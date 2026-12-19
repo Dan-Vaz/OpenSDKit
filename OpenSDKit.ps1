@@ -56,7 +56,7 @@ if ($PSCommandPath -and (Split-Path -Path $PSCommandPath -Leaf) -match '^opensdk
 # CONFIGURACAO GLOBAL
 # ==============================================================================
 $global:AppName       = "OpenSDKit"
-$global:AppVersion    = "0.1.0"
+$global:AppVersion    = "0.2.0"
 # Fonte oficial: o arquivo da branch main. E usada para checar atualizacao e
 # para reabrir a ferramenta como Administrador quando ela e aberta pelo comando.
 $global:CanonicalSourceUrl = "https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1"
@@ -73,10 +73,9 @@ $global:AssetsPath    = Join-Path $global:BasePath  "Assets"
 $global:ReportsPath   = Join-Path $global:BasePath  "Relatorios"
 $global:ConfigFile    = Join-Path $global:ConfigPath "apps.json"
 $global:ExtraConfigFile   = Join-Path $global:ConfigPath "extra_apps.json"
-$global:PrinterConfigFile = Join-Path $global:ConfigPath "printers_config.json"
-$global:PrinterCacheFile  = Join-Path $global:BasePath   "printers_cache.json"
 $global:UiPrefsFile   = Join-Path $global:ConfigPath "ui_prefs.json"
 $global:ChecklistStateFile = Join-Path $global:ConfigPath "checklist_state.json"
+$global:ChecklistFile     = Join-Path $global:ConfigPath "checklist.json"
 $global:LogFile       = Join-Path $global:BasePath   "opensdkit.log"
 $global:LogoFile      = Join-Path $global:AssetsPath "opensdkit.png"
 $global:IconFile      = Join-Path $global:AssetsPath "opensdkit.ico"
@@ -120,7 +119,6 @@ $global:WingetPath    = $null
 $global:ChocoPath     = $null
 $global:AppsList        = New-Object System.Collections.ArrayList
 $global:ExtraAppsList   = New-Object System.Collections.ArrayList
-$global:PrintersList     = New-Object System.Collections.ArrayList
 
 $global:StatusLabel     = $null
 $global:LogTextBox      = $null
@@ -914,12 +912,12 @@ function Get-SystemStatsSnapshot {
 }
 
 # ==============================================================================
-# CHECKLIST DE FORMATACAO / CONFIGURACAO - guia passo a passo pra padronizar
-# a preparacao de maquina nova (formatacao/entrega), com progresso salvo por
-# maquina. Estrutura fixa (2 niveis: item + sub-itens), sem persistencia de
-# "quem" marcou - so o estado marcado/desmarcado de cada item, por Id estavel.
+# CHECKLIST - roteiro de preparacao e entrega, com progresso salvo por maquina.
+# Dois niveis (etapa + subitens). Cada empresa pode trocar o roteiro pelo botao
+# "Editar Checklist"; o roteiro proprio fica em checklist.json. Sem esse
+# arquivo, vale o roteiro padrao abaixo.
 # ==============================================================================
-function Get-ChecklistDefinition {
+function Get-DefaultChecklistDefinition {
     return @(
         [PSCustomObject]@{ Id="antes"; Text="Antes de comecar"; Children=@(
             [PSCustomObject]@{ Id="antes_backup";     Text="Fazer backup dos arquivos do usuario" }
@@ -954,6 +952,139 @@ function Get-ChecklistDefinition {
     )
 }
 
+function Get-ChecklistDefinition {
+    if (Test-Path $global:ChecklistFile) {
+        try {
+            $json = Get-Content $global:ChecklistFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+            $itens = @(foreach ($e in @($json.Etapas)) {
+                if ([string]::IsNullOrWhiteSpace([string]$e.Text)) { continue }
+                $filhos = @(foreach ($c in @($e.Children)) {
+                    if ($null -ne $c -and -not [string]::IsNullOrWhiteSpace([string]$c.Text)) { [PSCustomObject]@{ Id=[string]$c.Id; Text=[string]$c.Text } }
+                })
+                [PSCustomObject]@{ Id=[string]$e.Id; Text=[string]$e.Text; Children=$filhos }
+            })
+            if ($itens.Count -gt 0) { return $itens }
+        } catch { Write-Log -Message ("[CHECKLIST] checklist.json ilegivel, usando o roteiro padrao: {0}" -f $_.Exception.Message) -Level "WARN" }
+    }
+    return @(Get-DefaultChecklistDefinition)
+}
+
+# Texto do editor: uma etapa por linha; "- " no comeco da linha vira subitem.
+function ConvertTo-ChecklistText {
+    param([object[]]$Definition)
+    $linhas = New-Object System.Collections.ArrayList
+    foreach ($e in $Definition) {
+        [void]$linhas.Add([string]$e.Text)
+        foreach ($c in @($e.Children)) { if ($null -ne $c) { [void]$linhas.Add("- " + [string]$c.Text) } }
+    }
+    return ($linhas -join "`r`n")
+}
+
+# Itens cujo texto nao mudou mantem o Id, para nao perder o que ja foi marcado.
+function ConvertFrom-ChecklistText {
+    param([string]$Text,[object[]]$Current)
+    $ids = @{}
+    foreach ($e in @($Current)) {
+        foreach ($n in (@($e) + @($e.Children))) {
+            if ($null -eq $n) { continue }
+            $chave = ([string]$n.Text).Trim().ToLowerInvariant()
+            if (-not $ids.ContainsKey($chave)) { $ids[$chave] = New-Object System.Collections.Queue }
+            $ids[$chave].Enqueue([string]$n.Id)
+        }
+    }
+    $itens = New-Object System.Collections.ArrayList
+    foreach ($linha in ($Text -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($linha)) { continue }
+        $filho = ($linha -match '^\s*[-*]') -or ($linha -match '^\s')
+        $texto = ($linha -replace '^\s*[-*]?\s*','').Trim()
+        if (-not $texto) { continue }
+        $chave = $texto.ToLowerInvariant()
+        $id = if ($ids.ContainsKey($chave) -and $ids[$chave].Count -gt 0) { [string]$ids[$chave].Dequeue() } else { "item_" + [guid]::NewGuid().ToString("N").Substring(0,12) }
+        if ($filho -and $itens.Count -gt 0) {
+            $itens[$itens.Count-1].Children += [PSCustomObject]@{ Id=$id; Text=$texto }
+        } else {
+            [void]$itens.Add([PSCustomObject]@{ Id=$id; Text=$texto; Children=@() })
+        }
+    }
+    return $itens.ToArray()
+}
+
+function Save-ChecklistDefinition {
+    param([object[]]$Definition)
+    try {
+        [PSCustomObject]@{ Versao=1; Etapas=@($Definition) } | ConvertTo-Json -Depth 6 | Out-File $global:ChecklistFile -Encoding UTF8 -Force -ErrorAction Stop
+        Write-Log -Message ("[CHECKLIST] Roteiro salvo com {0} etapa(s)." -f @($Definition).Count) -Level "SUCCESS"
+        return $true
+    } catch {
+        Write-Log -Message ("[CHECKLIST] Falha ao salvar o roteiro: {0}" -f $_.Exception.Message) -Level "ERROR"
+        Show-ErrorBox ("Nao foi possivel salvar o checklist. Reabra a ferramenta como Administrador e tente de novo.`n`n{0}" -f $_.Exception.Message)
+        return $false
+    }
+}
+
+$script:ChecklistEditorXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Editar Checklist" Height="640" Width="720" MinHeight="420" MinWidth="620"
+        WindowStartupLocation="CenterOwner"
+        Background="{DynamicResource BrushSurface}">
+    <Grid Margin="20">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+        <TextBlock Grid.Row="0" Text="Checklist da sua empresa" Foreground="{DynamicResource BrushText}" FontSize="18" FontWeight="Bold" Margin="0,0,0,6"/>
+        <TextBlock Grid.Row="1" Text="Escreva uma etapa por linha. Para criar um subitem, comece a linha com um traco (-). Use Exportar e Importar para levar o mesmo roteiro a outros computadores." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" TextWrapping="Wrap" Margin="0,0,0,12"/>
+        <TextBox Grid.Row="2" x:Name="TxtRoteiro" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontSize="13" Padding="10" Background="{DynamicResource BrushInputBg}" Foreground="{DynamicResource BrushText}" CaretBrush="{DynamicResource BrushText}" BorderBrush="{DynamicResource BrushInputBorder}"/>
+        <DockPanel Grid.Row="3" Margin="0,16,0,0" LastChildFill="False">
+            <Button DockPanel.Dock="Left" x:Name="BtnImportar" Content="Importar" Width="90" Height="34" Margin="0,0,8,0" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
+            <Button DockPanel.Dock="Left" x:Name="BtnExportar" Content="Exportar" Width="90" Height="34" Margin="0,0,8,0" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
+            <Button DockPanel.Dock="Left" x:Name="BtnPadrao" Content="Voltar ao padrao" Width="130" Height="34" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
+            <Button DockPanel.Dock="Right" x:Name="BtnSalvar" Content="Salvar" Width="110" Height="34" Background="{DynamicResource BrushSuccess}" Foreground="White" BorderThickness="0" FontWeight="Bold"/>
+            <Button DockPanel.Dock="Right" x:Name="BtnCancelar" Content="Cancelar" Width="90" Height="34" Margin="0,0,8,0" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
+        </DockPanel>
+    </Grid>
+</Window>
+'@
+
+# Devolve $true quando o roteiro foi salvo. Importar e "Voltar ao padrao" so
+# trocam o texto na tela: nada muda ate clicar em Salvar.
+function Show-ChecklistEditorDialog {
+    $reader = [System.Xml.XmlNodeReader]::new([xml]$script:ChecklistEditorXaml)
+    $dlg = [System.Windows.Markup.XamlReader]::Load($reader)
+    $dlg.Owner = $global:MainWindow
+    Set-DialogTheme -Dialog $dlg
+    $txt = $dlg.FindName("TxtRoteiro")
+    $atual = @(Get-ChecklistDefinition)
+    $txt.Text = ConvertTo-ChecklistText -Definition $atual
+    $global:ChecklistEditorSalvou = $false
+    $dlg.FindName("BtnPadrao").Add_Click({
+        if (Confirm-Action "Trocar o texto pelo roteiro padrao do OpenSDKit? A troca so vale depois de clicar em Salvar." "Voltar ao padrao") {
+            $txt.Text = ConvertTo-ChecklistText -Definition @(Get-DefaultChecklistDefinition)
+        }
+    }.GetNewClosure())
+    $dlg.FindName("BtnImportar").Add_Click({
+        try {
+            $ofd = New-Object Microsoft.Win32.OpenFileDialog
+            $ofd.Title = "Importar checklist"; $ofd.Filter = "Arquivo de texto (*.txt)|*.txt"
+            if ($ofd.ShowDialog($dlg)) { $txt.Text = [IO.File]::ReadAllText($ofd.FileName) }
+        } catch { Show-ErrorBox ("Nao foi possivel importar o arquivo.`n`n{0}" -f $_.Exception.Message) }
+    }.GetNewClosure())
+    $dlg.FindName("BtnExportar").Add_Click({
+        try {
+            $sfd = New-Object Microsoft.Win32.SaveFileDialog
+            $sfd.Title = "Exportar checklist"; $sfd.Filter = "Arquivo de texto (*.txt)|*.txt"; $sfd.FileName = "checklist.txt"
+            if ($sfd.ShowDialog($dlg)) { [IO.File]::WriteAllText($sfd.FileName,$txt.Text,(New-Object Text.UTF8Encoding($true))) }
+        } catch { Show-ErrorBox ("Nao foi possivel exportar o arquivo.`n`n{0}" -f $_.Exception.Message) }
+    }.GetNewClosure())
+    $dlg.FindName("BtnSalvar").Add_Click({
+        $novo = @(ConvertFrom-ChecklistText -Text $txt.Text -Current $atual)
+        if ($novo.Count -eq 0) { Show-Warning "O checklist precisa ter pelo menos uma etapa."; return }
+        if (Save-ChecklistDefinition -Definition $novo) { $global:ChecklistEditorSalvou = $true; $dlg.Close() }
+    }.GetNewClosure())
+    $dlg.FindName("BtnCancelar").Add_Click({ $dlg.Close() }.GetNewClosure())
+    [void]$dlg.ShowDialog()
+    return $global:ChecklistEditorSalvou
+}
 function Get-ChecklistState {
     $result = @{}
     if (Test-Path $global:ChecklistStateFile) {
@@ -1957,649 +2088,8 @@ function Reset-PrintSpooler {
 }
 
 # ==============================================================================
-# IMPRESSORAS DE REDE - consulta o servidor de impressao (spooler) e faz SNMP
-# direto no IP de cada impressora para ler nivel de toner/uptime/paginas.
-# So funciona com a maquina conectada a rede/VPN da empresa.
-# ==============================================================================
-function Get-PrinterConfig {
-    if (-not (Test-Path $global:PrinterConfigFile)) {
-        [PSCustomObject]@{ ServidorPrint = $env:COMPUTERNAME; SnmpCommunity = "public"; TempoRefreshMinutos = 5 } |
-            ConvertTo-Json | Out-File $global:PrinterConfigFile -Encoding UTF8 -Force
-    }
-    try {
-        $cfg = Get-Content $global:PrinterConfigFile -Raw | ConvertFrom-Json
-        if (-not $cfg.PSObject.Properties['TempoRefreshMinutos'] -or -not $cfg.TempoRefreshMinutos) {
-            $cfg | Add-Member -NotePropertyName TempoRefreshMinutos -NotePropertyValue 5 -Force
-        }
-        return $cfg
-    } catch { return [PSCustomObject]@{ ServidorPrint = $env:COMPUTERNAME; SnmpCommunity = "public"; TempoRefreshMinutos = 5 } }
-}
-
-function Save-PrinterConfig {
-    param([string]$ServidorPrint, [string]$SnmpCommunity, [int]$TempoRefreshMinutos = 5)
-    [PSCustomObject]@{ ServidorPrint = $ServidorPrint; SnmpCommunity = $SnmpCommunity; TempoRefreshMinutos = $TempoRefreshMinutos } |
-        ConvertTo-Json | Out-File $global:PrinterConfigFile -Encoding UTF8 -Force
-}
-
-$script:ConfigServidorXaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Configurar Servidor de Impressao" Height="320" Width="440"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        Background="{DynamicResource BrushSurface}">
-    <Grid Margin="20">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <TextBlock Grid.Row="0" Text="Nome/IP do servidor de impressao:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,0,0,4"/>
-        <TextBox x:Name="TxtServidor" Grid.Row="1" Height="30" Padding="6,4" Background="{DynamicResource BrushInputBg}" Foreground="{DynamicResource BrushText}" BorderBrush="{DynamicResource BrushInputBorder}"/>
-        <TextBlock Grid.Row="2" Text="Comunidade SNMP:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,14,0,4"/>
-        <TextBox x:Name="TxtComunidade" Grid.Row="3" Height="30" Width="200" HorizontalAlignment="Left" Padding="6,4" Background="{DynamicResource BrushInputBg}" Foreground="{DynamicResource BrushText}" BorderBrush="{DynamicResource BrushInputBorder}"/>
-        <TextBlock Grid.Row="4" Text="Atualizar automaticamente a cada (minutos):" Foreground="{DynamicResource BrushTextMuted}" Margin="0,14,0,4"/>
-        <TextBox x:Name="TxtRefresh" Grid.Row="5" Height="30" Width="80" HorizontalAlignment="Left" Padding="6,4" Background="{DynamicResource BrushInputBg}" Foreground="{DynamicResource BrushText}" BorderBrush="{DynamicResource BrushInputBorder}"/>
-        <StackPanel Grid.Row="7" Orientation="Horizontal" HorizontalAlignment="Right">
-            <Button x:Name="BtnCancelar" Content="Cancelar" Width="100" Height="34" Margin="0,0,10,0" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
-            <Button x:Name="BtnSalvar" Content="Salvar" Width="120" Height="34" Background="{DynamicResource BrushSuccess}" Foreground="White" BorderThickness="0" FontWeight="Bold"/>
-        </StackPanel>
-    </Grid>
-</Window>
-'@
-
-function Show-ConfigurarServidorDialog {
-    $cfg = Get-PrinterConfig
-    $reader = [System.Xml.XmlNodeReader]::new([xml]$script:ConfigServidorXaml)
-    $dlg = [System.Windows.Markup.XamlReader]::Load($reader)
-    $dlg.Owner = $global:MainWindow
-    Set-DialogTheme -Dialog $dlg
-
-    $txtServidor   = $dlg.FindName("TxtServidor")
-    $txtComunidade = $dlg.FindName("TxtComunidade")
-    $txtRefresh    = $dlg.FindName("TxtRefresh")
-    $txtServidor.Text   = [string]$cfg.ServidorPrint
-    $txtComunidade.Text = [string]$cfg.SnmpCommunity
-    $txtRefresh.Text    = [string]$cfg.TempoRefreshMinutos
-
-    $global:ConfigServidorSalvou = $false
-    $dlg.FindName("BtnSalvar").Add_Click({
-        $mins = 5
-        try { if ($txtRefresh.Text) { $mins = [int]$txtRefresh.Text } } catch {}
-        if ($mins -lt 1) { $mins = 1 }
-        Save-PrinterConfig -ServidorPrint $txtServidor.Text.Trim() -SnmpCommunity $txtComunidade.Text.Trim() -TempoRefreshMinutos $mins
-        $global:ConfigServidorSalvou = $true
-        $dlg.DialogResult = $true
-        $dlg.Close()
-    }.GetNewClosure())
-    $dlg.FindName("BtnCancelar").Add_Click({ $dlg.DialogResult = $false; $dlg.Close() }.GetNewClosure())
-    [void]$dlg.ShowDialog()
-    return $global:ConfigServidorSalvou
-}
-
-# SNMP puro via UDP (sem dependencias externas) - le toner/uptime/paginas.
-function Get-TonerSNMP {
-    param([string]$IP, [int]$Qtd = 1, [string]$Community = "public")
-    try {
-        $udp = New-Object System.Net.Sockets.UdpClient
-        $udp.Client.ReceiveTimeout = 1500
-        $udp.Connect($IP, 161)
-
-        function Build-SnmpGet {
-            param([string]$oid, [string]$community)
-            $oidParts = $oid.Split('.') | ForEach-Object { [int]$_ }
-            $oidBytes = @(0x2b)
-            for ($i = 2; $i -lt $oidParts.Count; $i++) {
-                $val = $oidParts[$i]
-                if ($val -lt 128) { $oidBytes += [byte]$val }
-                else {
-                    $buf = @()
-                    $buf += [byte]($val -band 0x7F)
-                    $val = $val -shr 7
-                    while ($val -gt 0) {
-                        $buf = @([byte](($val -band 0x7F) -bor 0x80)) + $buf
-                        $val = $val -shr 7
-                    }
-                    $oidBytes += $buf
-                }
-            }
-            $oidTlv    = @(0x06, $oidBytes.Count) + $oidBytes
-            $nullTlv   = @(0x05, 0x00)
-            $varBind   = @(0x30, ($oidTlv.Count + $nullTlv.Count)) + $oidTlv + $nullTlv
-            $varBinds  = @(0x30, $varBind.Count) + $varBind
-            $communityBytes = [System.Text.Encoding]::ASCII.GetBytes($community)
-            $commTlv   = @(0x04, $communityBytes.Count) + $communityBytes
-            $reqId     = @(0x02, 0x04, 0x00, 0x00, 0x00, 0x01)
-            $errStat   = @(0x02, 0x01, 0x00)
-            $errIdx    = @(0x02, 0x01, 0x00)
-            $pdu       = @(0xa0) + @(0x00) + $reqId + $errStat + $errIdx + $varBinds
-            $pdu[1]    = $pdu.Count - 2
-            $version   = @(0x02, 0x01, 0x00)
-            $seq       = @(0x30) + @(0x00) + $version + $commTlv + $pdu
-            $seq[1]    = $seq.Count - 2
-            return [byte[]]$seq
-        }
-
-        function Parse-SnmpInt {
-            param([byte[]]$data)
-            if ($null -eq $data -or $data.Count -lt 4) { return $null }
-            $result = $null
-            $i = 0
-            while ($i -lt ($data.Count - 2)) {
-                if ($data[$i] -eq 0x02) {
-                    $len = $data[$i + 1]
-                    if ($len -ge 1 -and $len -le 4 -and ($i + 2 + $len) -le $data.Count) {
-                        $val = 0
-                        for ($j = 0; $j -lt $len; $j++) { $val = ($val -shl 8) -bor $data[$i + 2 + $j] }
-                        if ($i -gt 10) { $result = $val }
-                    }
-                }
-                $i++
-            }
-            return $result
-        }
-
-        function Parse-SnmpString {
-            param([byte[]]$data)
-            if ($null -eq $data -or $data.Count -lt 12) { return "" }
-            $result = ""
-            $i = 0
-            while ($i -lt ($data.Count - 2)) {
-                if ($data[$i] -eq 0x04) {
-                    $len = $data[$i + 1]
-                    if ($len -gt 0 -and ($i + 2 + $len) -le $data.Count -and $i -gt 10) {
-                        $result = [System.Text.Encoding]::ASCII.GetString($data[($i + 2)..($i + 1 + $len)]).Trim()
-                    }
-                }
-                $i++
-            }
-            return $result
-        }
-
-        function Parse-SnmpCounter {
-            param([byte[]]$data)
-            if ($null -eq $data -or $data.Count -lt 4) { return $null }
-            $result = $null
-            $i = 0
-            while ($i -lt ($data.Count - 2)) {
-                if ($data[$i] -eq 0x41 -or $data[$i] -eq 0x02) {
-                    $len = $data[$i + 1]
-                    if ($len -ge 1 -and $len -le 5 -and ($i + 2 + $len) -le $data.Count) {
-                        $val = 0
-                        for ($j = 0; $j -lt $len; $j++) { $val = ($val -shl 8) -bor $data[$i + 2 + $j] }
-                        if ($i -gt 10) { $result = $val }
-                    }
-                }
-                $i++
-            }
-            return $result
-        }
-
-        $ep = [System.Net.IPEndPoint]::new([System.Net.IPAddress]::Any, 0)
-
-        $uptimeStr = "N/A"
-        try {
-            $pkgUptime = Build-SnmpGet "1.3.6.1.2.1.1.3.0" $Community
-            $udp.Send($pkgUptime, $pkgUptime.Count) | Out-Null
-            $respUptime = $udp.Receive([ref]$ep)
-            $ticks = $null
-            for ($i = 0; $i -lt ($respUptime.Count - 2); $i++) {
-                if ($respUptime[$i] -eq 0x43) {
-                    $len = $respUptime[$i + 1]
-                    if ($len -ge 1 -and $len -le 5 -and ($i + 2 + $len) -le $respUptime.Count) {
-                        $val = 0
-                        for ($j = 0; $j -lt $len; $j++) { $val = ($val -shl 8) -bor $respUptime[$i + 2 + $j] }
-                        $ticks = $val; break
-                    }
-                }
-            }
-            if ($null -ne $ticks) {
-                $sec = $ticks / 100
-                $uptimeStr = "$([math]::Floor($sec/86400))d, $([math]::Floor(($sec%86400)/3600))h, $([math]::Floor(($sec%3600)/60))m"
-            }
-        } catch {}
-
-        $pageCount = $null
-        try {
-            $pkgPagCount = Build-SnmpGet "1.3.6.1.2.1.43.10.2.1.4.1.1" $Community
-            $udp.Send($pkgPagCount, $pkgPagCount.Count) | Out-Null
-            $pageCount = Parse-SnmpCounter ($udp.Receive([ref]$ep))
-        } catch {}
-
-        $candidatos = @()
-        $falhasConsecutivas = 0
-        foreach ($indice in 1..20) {
-            try {
-                $pkgNivel = Build-SnmpGet "1.3.6.1.2.1.43.11.1.1.9.1.$indice" $Community
-                $udp.Send($pkgNivel, $pkgNivel.Count) | Out-Null
-                $nivel = Parse-SnmpInt ($udp.Receive([ref]$ep))
-
-                $pkgMax = Build-SnmpGet "1.3.6.1.2.1.43.11.1.1.8.1.$indice" $Community
-                $udp.Send($pkgMax, $pkgMax.Count) | Out-Null
-                $maximo = Parse-SnmpInt ($udp.Receive([ref]$ep))
-
-                if ($null -ne $nivel -and $null -ne $maximo -and $maximo -gt 0) {
-                    $falhasConsecutivas = 0
-                    $pkgDesc = Build-SnmpGet "1.3.6.1.2.1.43.11.1.1.6.1.$indice" $Community
-                    $udp.Send($pkgDesc, $pkgDesc.Count) | Out-Null
-                    $desc = Parse-SnmpString ($udp.Receive([ref]$ep))
-
-                    if ($desc -match "(?i)waste|descarte|lixeira|recovery|container|cleaner") { continue }
-
-                    $pct = [math]::Min(100, [math]::Max(0, [math]::Round(($nivel / $maximo) * 100)))
-
-                    $cor = "Preto"
-                    if      ($desc -match "(?i)cyan|ciano|azul|\bc\b")       { $cor = "Ciano" }
-                    elseif  ($desc -match "(?i)magenta|rosa|\bm\b")           { $cor = "Magenta" }
-                    elseif  ($desc -match "(?i)yellow|amarelo|\by\b")         { $cor = "Amarelo" }
-                    elseif  ($desc -match "(?i)black|preto|negro|\bk\b")      { $cor = "Preto" }
-                    elseif  ($Qtd -gt 1) {
-                        switch ($indice % 4) { 1{$cor="Ciano"} 2{$cor="Magenta"} 3{$cor="Amarelo"} 0{$cor="Preto"} }
-                    }
-
-                    $candidatos += [PSCustomObject]@{ Indice=$indice; Pct=$pct; CorToner=$cor; Maximo=$maximo }
-                } else {
-                    $falhasConsecutivas++
-                }
-            } catch {
-                $falhasConsecutivas++
-            }
-            if ($Qtd -eq 1 -and $candidatos.Count -ge 1) { break }
-            if ($Qtd -gt 1 -and $candidatos.Count -ge 8) { break }
-            if ($falhasConsecutivas -ge 3) { break }
-        }
-
-        $melhores = @()
-        if ($candidatos.Count -gt 0) {
-            if ($Qtd -gt 1) {
-                $pesos = @{ "Ciano"=1; "Magenta"=2; "Amarelo"=3; "Preto"=4 }
-                $melhores = $candidatos | Group-Object CorToner | ForEach-Object { $_.Group | Select-Object -First 1 } | Sort-Object { $pesos[$_.CorToner] }
-            } else {
-                $melhores = $candidatos | Sort-Object Maximo -Descending | Select-Object -First 1
-            }
-        }
-
-        $udp.Dispose()
-        return @{ Toners=$melhores; Uptime=$uptimeStr; PageCount=$pageCount }
-    } catch {
-        if ($null -ne $udp) { $udp.Dispose() }
-        return @{ Toners=$null; Uptime="Erro"; PageCount=$null }
-    }
-}
-
-function Obter-Modelo {
-    param([string]$Driver)
-    switch -Regex ($Driver) {
-        "P 311"     { "Ricoh P311" }
-        "P 502"     { "Ricoh P502" }
-        "M3040"     { "Kyocera M3040idn" }
-        "P3055"     { "Kyocera P3055dn" }
-        "M6530"     { "Kyocera M6530cdn" }
-        "Honeywell" { "Honeywell RP4f" }
-        default     { $Driver -replace '\s+(PCL\d*|PS|KX|XPS|UFR\s*II|Class Driver)\b.*', '' }
-    }
-}
-
-# Consulta o spooler do servidor de impressao configurado e faz SNMP em paralelo
-# (runspace pool) em cada impressora. Em caso de falha, cai para o ultimo
-# resultado bom conhecido, salvo em disco.
-function Get-ImpressorasRede {
-    $cfg = Get-PrinterConfig
-    Set-Status ("Consultando spooler em '{0}'..." -f $cfg.ServidorPrint)
-
-    # Get-PrinterPort/Get-Printer -ComputerName sao chamadas RPC sincronas -
-    # contra um servidor inacessivel podem travar por MINUTOS (timeout de RPC
-    # do Windows), o que parece "a ferramenta travou/fechou" pro usuario.
-    # Rodar numa runspace do MESMO processo nao resolve: .Stop()/.Dispose()
-    # numa runspace presa numa chamada nativa bloqueante tambem trava (nao da
-    # pra interromper uma thread a forca em .NET). A unica forma confiavel de
-    # limitar isso e rodar num PROCESSO filho de verdade e matar o processo
-    # (Process.Kill funciona mesmo com a thread presa em codigo nativo).
-    $ports = $null; $printers = $null; $consultaOk = $false; $erroConsulta = ""
-    $tempOut = Join-Path $env:TEMP ("opensdkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".json")
-    $tempScript = Join-Path $env:TEMP ("opensdkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".ps1")
-    $proc = $null
-    try {
-        $scriptBody = @'
-param([string]$Servidor,[string]$OutFile)
-try {
-    $ports    = Get-PrinterPort -ComputerName $Servidor -ErrorAction Stop
-    $printers = Get-Printer -ComputerName $Servidor -ErrorAction Stop
-    [PSCustomObject]@{ Ok=$true; Ports=@($ports); Printers=@($printers) } | ConvertTo-Json -Depth 6 -Compress | Out-File -LiteralPath $OutFile -Encoding UTF8
-} catch {
-    [PSCustomObject]@{ Ok=$false; Error=$_.Exception.Message } | ConvertTo-Json -Compress | Out-File -LiteralPath $OutFile -Encoding UTF8
-}
-'@
-        Set-Content -LiteralPath $tempScript -Value $scriptBody -Encoding UTF8 -Force
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName  = "powershell.exe"
-        $psi.Arguments = ConvertTo-ProcessArgumentString -Arguments @("-NoProfile","-NonInteractive","-File",$tempScript,$cfg.ServidorPrint,$tempOut)
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow  = $true
-        $psi.WindowStyle     = [System.Diagnostics.ProcessWindowStyle]::Hidden
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        [void]$proc.Start()
-        if ($proc.WaitForExit(12000)) {
-            if (Test-Path $tempOut) {
-                $res = Get-Content -LiteralPath $tempOut -Raw | ConvertFrom-Json
-                if ($res.Ok) { $ports = @($res.Ports); $printers = @($res.Printers); $consultaOk = $true }
-                else { $erroConsulta = [string]$res.Error }
-            } else { $erroConsulta = "Processo de consulta nao gerou resultado." }
-        } else {
-            $erroConsulta = "Timeout apos 12s consultando o servidor de impressao."
-            try { $proc.Kill() } catch {}
-        }
-    } catch { $erroConsulta = $_.Exception.Message }
-    finally {
-        if ($proc -ne $null) { try { $proc.Dispose() } catch {} }
-        if (Test-Path $tempScript) { Remove-Item $tempScript -Force -EA SilentlyContinue }
-        if (Test-Path $tempOut)    { Remove-Item $tempOut -Force -EA SilentlyContinue }
-    }
-
-    if (-not $consultaOk) {
-        Write-Log -Message ("[PRINT] Servidor '{0}' inacessivel: {1}" -f $cfg.ServidorPrint,$erroConsulta) -Level "ERROR"
-        if (Test-Path $global:PrinterCacheFile) {
-            try {
-                $cache = Get-Content $global:PrinterCacheFile -Raw | ConvertFrom-Json
-                return @($cache)
-            } catch {}
-        }
-        return @()
-    }
-
-    $portMap = @{}
-    foreach ($port in $ports) { if ($port.Name) { $portMap[$port.Name] = [string]$port.PrinterHostAddress } }
-
-    $pool = [runspacefactory]::CreateRunspacePool(1, 30)
-    $pool.Open()
-    $defGetToner = (Get-Command Get-TonerSNMP).Definition
-    $defObterMod = (Get-Command Obter-Modelo).Definition
-    $snmpCommunity = [string]$cfg.SnmpCommunity
-
-    $tasks = @()
-    foreach ($printer in $printers) {
-        $ps = [powershell]::Create()
-        $ps.RunspacePool = $pool
-        [void]$ps.AddScript(@"
-param(`$p, `$portMap, `$defGetToner, `$defObterMod, `$snmpCommunity)
-Invoke-Expression "function Get-TonerSNMP { `$defGetToner }"
-Invoke-Expression "function Obter-Modelo { `$defObterMod }"
-
-`$ip     = if (`$portMap.ContainsKey(`$p.PortName)) { `$portMap[`$p.PortName] } else { `$p.PortName }
-`$online = `$false
-if (`$ip -match '^\d') {
-    try { if ((New-Object System.Net.NetworkInformation.Ping).Send(`$ip, 400).Status -eq 'Success') { `$online = `$true } } catch {}
-}
-`$modelo = Obter-Modelo `$p.DriverName
-`$qtd    = if (`$modelo -match 'color|M6530' -or `$p.Name -match 'color') { 4 } else { 1 }
-`$snmp   = @{ Toners = `$null; Uptime = 'N/A'; PageCount = `$null }
-
-if (`$online -and `$modelo -notmatch 'Honeywell' -and `$p.Name -notmatch 'Honeywell|Etiqueta') {
-    `$snmp = Get-TonerSNMP -IP `$ip -Qtd `$qtd -Community `$snmpCommunity
-}
-
-return [PSCustomObject]@{
-    Nome      = `$p.Name
-    IP        = `$ip
-    Modelo    = `$modelo
-    Status    = if (`$online) { 'Online' } else { 'Offline' }
-    Toner     = (@(`$snmp.Toners | ForEach-Object { "{0}:{1}%" -f (`$_.CorToner.Substring(0,1)), `$_.Pct }) -join " ")
-    Uptime    = `$snmp.Uptime
-    PageCount = `$snmp.PageCount
-}
-"@)
-        [void]$ps.AddArgument($printer)
-        [void]$ps.AddArgument($portMap)
-        [void]$ps.AddArgument($defGetToner)
-        [void]$ps.AddArgument($defObterMod)
-        [void]$ps.AddArgument($snmpCommunity)
-        $tasks += @{ Pipe = $ps; Handle = $ps.BeginInvoke() }
-    }
-
-    $resultado = @()
-    $total = $tasks.Count; $done = 0
-    foreach ($t in $tasks) {
-        $done++
-        Set-Status ("Varrendo impressoras... ({0}/{1})" -f $done,$total)
-        try {
-            $obj = $t.Pipe.EndInvoke($t.Handle) | Select-Object -Last 1
-            if ($null -ne $obj) { $resultado += $obj }
-        } catch { Write-Log -Message ("[PRINT] Erro ao processar impressora: {0}" -f $_.Exception.Message) -Level "ERROR" }
-        $t.Pipe.Dispose()
-    }
-    $pool.Close(); $pool.Dispose()
-
-    try { $resultado | ConvertTo-Json -Depth 5 | Out-File $global:PrinterCacheFile -Encoding UTF8 -Force } catch {}
-    Set-Status ("Varredura concluida: {0} impressora(s)." -f $resultado.Count) "SUCCESS"
-    return $resultado
-}
-
-function Export-PrintersCsv {
-    param([array]$Printers)
-    $path = Join-Path $global:ReportsPath ("Impressoras-{0}.csv" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
-    $lines = @("Nome,IP,Modelo,Status,Toner,Uptime,PaginasImpressas")
-    foreach ($p in $Printers) {
-        $lines += ('{0},{1},{2},{3},"{4}",{5},{6}' -f $p.Nome,$p.IP,$p.Modelo,$p.Status,$p.Toner,$p.Uptime,$p.PageCount)
-    }
-    $lines | Out-File $path -Encoding UTF8 -Force
-    return $path
-}
-
-# Envia pagina de teste para uma impressora ja instalada localmente (precisa
-# de uma fila local correspondente - impressoras so mapeadas no servidor e
-# nao conectadas nesta maquina nao suportam pagina de teste local).
-function Invoke-PrintTestPage {
-    param([string]$Nome)
-    $safeNome = $Nome.Replace("'","''")
-    try {
-        $printerObj = Get-CimInstance -ClassName Win32_Printer -Filter ("Name='{0}'" -f $safeNome) -ErrorAction Stop
-        if ($printerObj) {
-            Invoke-CimMethod -InputObject $printerObj -MethodName PrintTestPage -ErrorAction Stop | Out-Null
-            Show-Info ("Pagina de teste enviada para {0}." -f $Nome)
-            Write-Log -Message ("[PRINT] Pagina de teste enviada para {0}." -f $Nome) -Level "SUCCESS"
-            return
-        }
-    } catch {}
-    Show-Warning ("'{0}' nao esta instalada como fila local nesta maquina.`n`nMapeie a impressora primeiro (Gerenciar Driver > Mapear via Rede) antes de enviar uma pagina de teste." -f $Nome)
-}
-
-# ==============================================================================
-# GERENCIAMENTO DE DRIVER (versao simplificada - sem pasta local de drivers,
-# incompativel com a distribuicao em arquivo unico). So oferece as duas
-# acoes que nao dependem de arquivos empacotados junto do script.
-# ==============================================================================
-$script:DriverPopupXaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Gerenciar Driver" Height="320" Width="460"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        Background="{DynamicResource BrushSurface}">
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/><RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <TextBlock x:Name="TxtNome" Grid.Row="0" Foreground="{DynamicResource BrushText}" FontSize="18" FontWeight="Bold" TextWrapping="Wrap"/>
-        <TextBlock x:Name="TxtModelo" Grid.Row="1" Foreground="{DynamicResource BrushTextMuted}" FontSize="13" Margin="0,4,0,16"/>
-        <StackPanel Grid.Row="2">
-            <Border Background="{DynamicResource BrushSurfaceAlt}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="6" Padding="14" Margin="0,0,0,10">
-                <StackPanel>
-                    <TextBlock Text="Impressora gerenciada pelo servidor de impressao" Foreground="{DynamicResource BrushText}" FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap"/>
-                    <TextBlock Text="Abre o assistente nativo do Windows para conectar via \\servidor\impressora." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,4,0,10" TextWrapping="Wrap"/>
-                    <Button x:Name="BtnMapear" Content="Mapear via Rede" Height="34" Background="{DynamicResource BrushAccent}" Foreground="White" BorderThickness="0" FontWeight="SemiBold" Cursor="Hand"/>
-                </StackPanel>
-            </Border>
-            <Border Background="{DynamicResource BrushSurfaceAlt}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="6" Padding="14">
-                <StackPanel>
-                    <TextBlock Text="Driver manual" Foreground="{DynamicResource BrushText}" FontWeight="SemiBold" FontSize="13"/>
-                    <TextBlock Text="Selecione um arquivo .inf ou .exe do driver no computador." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,4,0,10" TextWrapping="Wrap"/>
-                    <Button x:Name="BtnManual" Content="Selecionar Driver Manual" Height="34" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0" FontWeight="SemiBold" Cursor="Hand"/>
-                </StackPanel>
-            </Border>
-        </StackPanel>
-        <Button x:Name="BtnFechar" Grid.Row="3" Content="Fechar" Width="100" Height="34" HorizontalAlignment="Right" Margin="0,16,0,0" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" BorderThickness="0"/>
-    </Grid>
-</Window>
-'@
-
-function Show-DriverPopupSimplificado {
-    param([string]$Nome,[string]$Modelo,[string]$IP)
-    $reader = [System.Xml.XmlNodeReader]::new([xml]$script:DriverPopupXaml)
-    $dlg = [System.Windows.Markup.XamlReader]::Load($reader)
-    $dlg.Owner = $global:MainWindow
-    Set-DialogTheme -Dialog $dlg
-    $dlg.FindName("TxtNome").Text   = $Nome
-    $dlg.FindName("TxtModelo").Text = ("Modelo: {0}" -f $Modelo)
-
-    $dlg.FindName("BtnMapear").Add_Click({
-        try {
-            $cfgLocal = Get-PrinterConfig
-            $uncPath  = "\\{0}\{1}" -f $cfgLocal.ServidorPrint,$Nome
-            $quote    = [char]34
-            Start-Process "rundll32.exe" -ArgumentList ("printui.dll,PrintUIEntry /in /n " + $quote + $uncPath + $quote) | Out-Null
-            $dlg.Close()
-        } catch { Show-ErrorBox ("Falha ao abrir o assistente de conexao.`n`n{0}" -f $_.Exception.Message) }
-    }.GetNewClosure())
-
-    $dlg.FindName("BtnManual").Add_Click({
-        $ofd = New-Object Microsoft.Win32.OpenFileDialog
-        $ofd.Filter = "Pacotes de instalacao (*.inf;*.exe)|*.inf;*.exe"
-        $ofd.Title  = "Selecionar driver manual para $Modelo"
-        if ($ofd.ShowDialog() -eq $true) {
-            $manualPath = $ofd.FileName
-            $quote = [char]34
-            try {
-                if ($manualPath -match "\.exe$") {
-                    Start-Process $manualPath -Wait
-                    Show-Info "Instalador manual executado."
-                } else {
-                    $proc = Start-Process "pnputil.exe" -ArgumentList ("/add-driver " + $quote + $manualPath + $quote + " /install") -Wait -PassThru
-                    if ($proc.ExitCode -eq 0) { Show-Info "Driver injetado com sucesso." }
-                    else { Show-Warning ("O Windows recusou o pacote do driver. Codigo: {0}" -f $proc.ExitCode); return }
-                }
-                $dlg.Close()
-            } catch { Show-ErrorBox ("Falha ao instalar driver manual.`n`n{0}" -f $_.Exception.Message) }
-        }
-    }.GetNewClosure())
-
-    $dlg.FindName("BtnFechar").Add_Click({ $dlg.Close() }.GetNewClosure())
-    [void]$dlg.ShowDialog()
-}
-
-# ==============================================================================
-# DETALHES DA IMPRESSORA (uptime, paginas, barras de toner)
-# ==============================================================================
-$script:PrinterDetailsXaml = @'
-<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Detalhes da Impressora" Height="440" Width="420"
-        WindowStartupLocation="CenterOwner" ResizeMode="NoResize"
-        Background="{DynamicResource BrushSurface}">
-    <Grid Margin="24">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-            <RowDefinition Height="Auto"/><RowDefinition Height="*"/>
-            <RowDefinition Height="Auto"/>
-        </Grid.RowDefinitions>
-        <TextBlock x:Name="TxtNome" Grid.Row="0" Foreground="{DynamicResource BrushText}" FontSize="18" FontWeight="Bold" TextWrapping="Wrap"/>
-        <TextBlock x:Name="TxtModelo" Grid.Row="1" Foreground="{DynamicResource BrushTextMuted}" FontSize="13" Margin="0,4,0,15"/>
-        <Border Grid.Row="2" Background="{DynamicResource BrushSurfaceAlt}" CornerRadius="6" Padding="14" Margin="0,0,0,15" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1">
-            <Grid>
-                <Grid.ColumnDefinitions><ColumnDefinition Width="120"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                    <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
-                <TextBlock Grid.Row="0" Grid.Column="0" Text="Endereco IP:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,5" FontSize="13"/>
-                <TextBlock x:Name="TxtIP" Grid.Row="0" Grid.Column="1" Foreground="{DynamicResource BrushText}" FontWeight="Bold" Margin="0,5" FontSize="13"/>
-                <TextBlock Grid.Row="1" Grid.Column="0" Text="Status atual:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,5" FontSize="13"/>
-                <TextBlock x:Name="TxtStatus" Grid.Row="1" Grid.Column="1" Foreground="{DynamicResource BrushAccent}" FontWeight="Bold" Margin="0,5" FontSize="13"/>
-                <TextBlock Grid.Row="2" Grid.Column="0" Text="Tempo Online:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,5" FontSize="13"/>
-                <TextBlock x:Name="TxtUptime" Grid.Row="2" Grid.Column="1" Foreground="{DynamicResource BrushText}" FontWeight="Bold" Margin="0,5" FontSize="13"/>
-                <TextBlock Grid.Row="3" Grid.Column="0" Text="Pags. Impressas:" Foreground="{DynamicResource BrushTextMuted}" Margin="0,5" FontSize="13"/>
-                <TextBlock x:Name="TxtPaginas" Grid.Row="3" Grid.Column="1" Foreground="{DynamicResource BrushText}" FontWeight="Bold" Margin="0,5" FontSize="13"/>
-            </Grid>
-        </Border>
-        <StackPanel Grid.Row="3">
-            <TextBlock Text="NIVEIS DE SUPRIMENTOS" Foreground="{DynamicResource BrushTextMuted}" FontSize="11" FontWeight="Bold" Margin="0,0,0,10"/>
-            <StackPanel x:Name="SpToners"/>
-        </StackPanel>
-        <Button x:Name="BtnFechar" Grid.Row="4" Content="Fechar" Width="100" Height="36" HorizontalAlignment="Right" Margin="0,10,0,0"
-                Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" FontWeight="SemiBold" BorderThickness="0"/>
-    </Grid>
-</Window>
-'@
-
-function Show-PrinterDetailsDialog {
-    param($Printer)
-    $reader = [System.Xml.XmlNodeReader]::new([xml]$script:PrinterDetailsXaml)
-    $dlg = [System.Windows.Markup.XamlReader]::Load($reader)
-    $dlg.Owner = $global:MainWindow
-    Set-DialogTheme -Dialog $dlg
-
-    $dlg.FindName("TxtNome").Text    = [string]$Printer.Nome
-    $dlg.FindName("TxtModelo").Text  = [string]$Printer.Modelo
-    $dlg.FindName("TxtIP").Text      = [string]$Printer.IP
-    $dlg.FindName("TxtStatus").Text  = [string]$Printer.Status
-    $dlg.FindName("TxtUptime").Text  = [string]$Printer.Uptime
-    $dlg.FindName("TxtPaginas").Text = [string]$Printer.PageCount
-
-    $spToners = $dlg.FindName("SpToners")
-    $mapaCores = @{ "P"="Preto"; "C"="Ciano"; "M"="Magenta"; "Y"="Amarelo" }
-    $mapaHex   = @{ "P"="#9CA3AF"; "C"="#00BCFF"; "M"="#EC4899"; "Y"="#EAB308" }
-    $tonerText = [string]$Printer.Toner
-    $achou = $false
-    if ($tonerText) {
-        foreach ($m in [regex]::Matches($tonerText,"([A-Za-z]+):(\d+)%")) {
-            $achou = $true
-            $sigla = $m.Groups[1].Value
-            $pct   = [int]$m.Groups[2].Value
-            $label = if ($mapaCores.ContainsKey($sigla)) { $mapaCores[$sigla] } else { $sigla }
-            $hex   = if ($mapaHex.ContainsKey($sigla)) { $mapaHex[$sigla] } else { "#219AF9" }
-
-            $row = New-Object System.Windows.Controls.Grid
-            $row.Margin = "0,0,0,10"
-            $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = 90
-            $c2 = New-Object System.Windows.Controls.ColumnDefinition
-            [void]$row.ColumnDefinitions.Add($c1); [void]$row.ColumnDefinitions.Add($c2)
-
-            $lbl = New-Object System.Windows.Controls.TextBlock
-            $lbl.Text = ("{0} {1}%" -f $label,$pct)
-            $lbl.Foreground = Get-Brush $hex
-            $lbl.FontSize = 12; $lbl.FontWeight = "Bold"; $lbl.VerticalAlignment = "Center"
-            [System.Windows.Controls.Grid]::SetColumn($lbl,0)
-            [void]$row.Children.Add($lbl)
-
-            $track = New-Object System.Windows.Controls.Border
-            $track.Height = 10; $track.CornerRadius = 5; $track.Background = Get-ThemeBrush "BrushBorder"
-            $track.VerticalAlignment = "Center"
-            $fillWidth = [double]([math]::Max(2,[math]::Round(($pct/100.0)*200)))
-            $fill = New-Object System.Windows.Controls.Border
-            $fill.Height = 10; $fill.CornerRadius = 5; $fill.Background = Get-Brush $hex
-            $fill.Width = $fillWidth; $fill.HorizontalAlignment = "Left"
-            $track.Child = $fill
-            [System.Windows.Controls.Grid]::SetColumn($track,1)
-            [void]$row.Children.Add($track)
-
-            [void]$spToners.Children.Add($row)
-        }
-    }
-    if (-not $achou) {
-        $lbl = New-Object System.Windows.Controls.TextBlock
-        $lbl.Text = "Sem leitura de suprimentos disponivel para este equipamento."
-        $lbl.Foreground = Get-ThemeBrush "BrushTextMuted"
-        $lbl.FontSize = 12; $lbl.TextWrapping = "Wrap"
-        [void]$spToners.Children.Add($lbl)
-    }
-
-    $dlg.FindName("BtnFechar").Add_Click({ $dlg.Close() }.GetNewClosure())
-    [void]$dlg.ShowDialog()
-}
-
-# ==============================================================================
 # INTERFACE (WPF) - shell novo com tema claro/escuro
-# Montado em fragmentos (XamlHead/XamlPanelsA/XamlPanelsB/XamlPanelsC) e
+# Montado em fragmentos (XamlHead/XamlPanelsA/XamlPanelsD/XamlPanelsC) e
 # concatenado em $script:MainWindowXaml logo antes do uso, para manter cada
 # bloco de texto administravel.
 # ==============================================================================
@@ -2695,26 +2185,6 @@ $script:XamlHead = @'
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="15">
                             <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" Margin="{TemplateBinding Padding}"/>
-                        </Border>
-                    </ControlTemplate>
-                </Setter.Value>
-            </Setter>
-        </Style>
-        <Style x:Key="RowActionButton" TargetType="Button">
-            <Setter Property="Width" Value="62"/>
-            <Setter Property="Height" Value="26"/>
-            <Setter Property="Margin" Value="0,0,4,0"/>
-            <Setter Property="FontSize" Value="10"/>
-            <Setter Property="Background" Value="{DynamicResource BrushSurfaceAlt}"/>
-            <Setter Property="Foreground" Value="{DynamicResource BrushText}"/>
-            <Setter Property="BorderBrush" Value="{DynamicResource BrushBorder}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="Template">
-                <Setter.Value>
-                    <ControlTemplate TargetType="Button">
-                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="4">
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
                     </ControlTemplate>
                 </Setter.Value>
@@ -2873,18 +2343,6 @@ $script:XamlHead = @'
                                 <TextBlock Grid.Column="1" Text="Rede" Style="{StaticResource SidebarNavLabel}"/>
                             </Grid>
                         </Button>
-                        <Button x:Name="NavImpressao" Style="{StaticResource SidebarButton}">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="Auto"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Border Grid.Column="0" Style="{StaticResource SidebarNavIcon}" Background="#7C6FFA">
-                                    <TextBlock Text="IP" Style="{StaticResource SidebarNavIconText}"/>
-                                </Border>
-                                <TextBlock Grid.Column="1" Text="Impressao" Style="{StaticResource SidebarNavLabel}"/>
-                            </Grid>
-                        </Button>
                         <TextBlock Text="SISTEMA" Style="{StaticResource NavGroupLabel}"/>
                         <Button x:Name="NavDiagnostico" Style="{StaticResource SidebarButton}">
                             <Grid>
@@ -3034,11 +2492,12 @@ $script:XamlPanelsA = @'
                         <RowDefinition Height="Auto"/><RowDefinition Height="*"/>
                     </Grid.RowDefinitions>
                     <TextBlock Grid.Row="0" Text="Checklist" Foreground="{DynamicResource BrushText}" FontSize="22" FontWeight="Bold" Margin="0,0,0,4"/>
-                    <TextBlock Grid.Row="1" Text="Formatacao / Configuracao - marque cada etapa conforme for concluindo. Progresso salvo automaticamente." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,0,0,14" TextWrapping="Wrap"/>
+                    <TextBlock Grid.Row="1" Text="Marque cada etapa conforme for concluindo. O progresso fica salvo nesta maquina. Use Editar Checklist para montar o roteiro da sua empresa." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,0,0,14" TextWrapping="Wrap"/>
                     <Grid Grid.Row="2" Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" x:Name="TxtChecklistProgresso" Text="0 de 22 concluidos" Foreground="{DynamicResource BrushAccent}" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/>
-                        <Button Grid.Column="1" x:Name="BtnResetarChecklist" Content="Resetar Checklist" Width="160" Height="34" Style="{StaticResource CardButton}" Background="{DynamicResource BrushDanger}"/>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" x:Name="TxtChecklistProgresso" Text="" Foreground="{DynamicResource BrushAccent}" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/>
+                        <Button Grid.Column="1" x:Name="BtnEditarChecklist" Content="Editar Checklist" Width="160" Height="34" Margin="0,0,10,0" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}"/>
+                        <Button Grid.Column="2" x:Name="BtnResetarChecklist" Content="Desmarcar Tudo" Width="160" Height="34" Style="{StaticResource CardButton}" Background="{DynamicResource BrushDanger}"/>
                     </Grid>
                     <ScrollViewer Grid.Row="3">
                         <Grid>
@@ -3075,7 +2534,6 @@ $script:XamlPanelsA = @'
                                             <Button x:Name="BtnInstalarChoco" Content="Instalar Chocolatey" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}" Width="150" Height="30"/>
                                         </StackPanel>
                                     </StackPanel>
-                                    <Button Grid.Column="1" x:Name="BtnAbrirUtilitarios" Content="UTILITARIOS" Style="{StaticResource CardButton}" Background="{DynamicResource BrushSuccess}" Foreground="White" FontWeight="Bold" Width="170" Height="54" VerticalAlignment="Center" Margin="14,0,0,0"/>
                                 </Grid>
                             </Border>
 
@@ -3136,95 +2594,6 @@ $script:XamlPanelsA = @'
                             </Grid>
                         </StackPanel>
                     </ScrollViewer>
-                </Grid>
-'@
-
-$script:XamlPanelsB = @'
-                <!-- Impressao -->
-                <Grid x:Name="PanelImpressao" Visibility="Collapsed">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Grid.Row="0" Text="Impressao" Foreground="{DynamicResource BrushText}" FontSize="22" FontWeight="Bold" Margin="0,0,0,14"/>
-
-                    <Border Grid.Row="1" Style="{StaticResource Card}">
-                        <StackPanel>
-                            <TextBlock Text="Spooler de impressao" Foreground="{DynamicResource BrushText}" FontWeight="SemiBold" Margin="0,0,0,4"/>
-                            <TextBlock Text="Reinicia o servico de spooler e limpa a fila de impressao travada. Requer Administrador." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,0,0,10"/>
-                            <Button x:Name="BtnSpooler" Content="Reiniciar Spooler de Impressao" Width="260" HorizontalAlignment="Left" Style="{StaticResource CardButton}" Background="{DynamicResource BrushDanger}"/>
-                        </StackPanel>
-                    </Border>
-
-                    <Grid Grid.Row="2" Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/>
-                        </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Margin="0,0,5,0" Style="{StaticResource Card}">
-                            <StackPanel>
-                                <TextBlock Text="TOTAL" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold"/>
-                                <TextBlock x:Name="TxtStatTotal" Text="0" Foreground="{DynamicResource BrushText}" FontSize="32" FontWeight="Bold" Margin="0,4,0,0"/>
-                            </StackPanel>
-                        </Border>
-                        <Border Grid.Column="1" Margin="5,0" Style="{StaticResource Card}">
-                            <StackPanel>
-                                <TextBlock Text="ONLINE" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold"/>
-                                <TextBlock x:Name="TxtStatOnline" Text="0" Foreground="{DynamicResource BrushAccent}" FontSize="32" FontWeight="Bold" Margin="0,4,0,0"/>
-                            </StackPanel>
-                        </Border>
-                        <Border Grid.Column="2" Margin="5,0,0,0" Style="{StaticResource Card}">
-                            <StackPanel>
-                                <TextBlock Text="OFFLINE" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold"/>
-                                <TextBlock x:Name="TxtStatOffline" Text="0" Foreground="{DynamicResource BrushDanger}" FontSize="32" FontWeight="Bold" Margin="0,4,0,0"/>
-                            </StackPanel>
-                        </Border>
-                    </Grid>
-
-                    <Grid Grid.Row="3" Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
-                            <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox Grid.Column="0" x:Name="TxtPesquisaImpressoras" Style="{StaticResource SearchBox}" Text="Pesquisar impressora..." Foreground="{DynamicResource BrushTextMuted}" Width="220" Margin="0,0,10,0"/>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button x:Name="BtnFiltroTodos"   Content="Todos"   Style="{StaticResource FilterChip}"/>
-                            <Button x:Name="BtnFiltroOnline"  Content="Online"  Style="{StaticResource FilterChip}"/>
-                            <Button x:Name="BtnFiltroOffline" Content="Offline" Style="{StaticResource FilterChip}"/>
-                        </StackPanel>
-                        <TextBlock Grid.Column="2" x:Name="TxtUltimaAtualizacao" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,14,0"/>
-                        <StackPanel Grid.Column="3" Orientation="Horizontal">
-                            <Button x:Name="BtnConfigServidor" Content="Configurar Servidor" Width="150" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" Margin="0,0,8,0"/>
-                            <Button x:Name="BtnEscanear"       Content="Escanear Rede"       Width="130" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}" Margin="0,0,8,0"/>
-                            <Button x:Name="BtnExportarCsv"    Content="Exportar CSV"        Width="120" Style="{StaticResource CardButton}" Background="{DynamicResource BrushSuccess}"/>
-                        </StackPanel>
-                    </Grid>
-
-                    <DataGrid Grid.Row="4" x:Name="DgImpressoras" AutoGenerateColumns="False" IsReadOnly="True"
-                              Background="{DynamicResource BrushSurface}" Foreground="{DynamicResource BrushText}" BorderThickness="1" BorderBrush="{DynamicResource BrushBorder}" HeadersVisibility="Column"
-                              RowBackground="{DynamicResource BrushSurface}" AlternatingRowBackground="{DynamicResource BrushSurfaceAlt}" GridLinesVisibility="None" RowHeight="42">
-                        <DataGrid.Columns>
-                            <DataGridTextColumn Header="NOME" Binding="{Binding Nome}" Width="2*"/>
-                            <DataGridTextColumn Header="IP" Binding="{Binding IP}" Width="1*"/>
-                            <DataGridTextColumn Header="MODELO" Binding="{Binding Modelo}" Width="2*"/>
-                            <DataGridTextColumn Header="TONER" Binding="{Binding Toner}" Width="1.3*"/>
-                            <DataGridTextColumn Header="STATUS" Binding="{Binding Status}" Width="1*"/>
-                            <DataGridTextColumn Header="PAGINAS" Binding="{Binding PageCount}" Width="1*"/>
-                            <DataGridTextColumn Header="UPTIME" Binding="{Binding Uptime}" Width="1.3*"/>
-                            <DataGridTemplateColumn Header="ACOES" Width="270">
-                                <DataGridTemplateColumn.CellTemplate>
-                                    <DataTemplate>
-                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="4,0">
-                                            <Button Content="Detalhes" Tag="Detalhes" Style="{StaticResource RowActionButton}" ToolTip="Ver detalhes do equipamento"/>
-                                            <Button Content="Web" Tag="Web" Style="{StaticResource RowActionButton}" ToolTip="Abrir pagina web da impressora"/>
-                                            <Button Content="Teste" Tag="Teste" Style="{StaticResource RowActionButton}" ToolTip="Enviar pagina de teste"/>
-                                            <Button Content="Driver" Tag="Driver" Style="{StaticResource RowActionButton}" ToolTip="Gerenciar driver"/>
-                                        </StackPanel>
-                                    </DataTemplate>
-                                </DataGridTemplateColumn.CellTemplate>
-                            </DataGridTemplateColumn>
-                        </DataGrid.Columns>
-                    </DataGrid>
                 </Grid>
 '@
 
@@ -4768,14 +4137,14 @@ $script:XamlPanelsD = @'
 '@
 
 function Show-MainWindow {
-    $script:MainWindowXaml = $script:XamlHead + $script:XamlPanelsA + $script:XamlPanelsB + $script:XamlPanelsD + $script:XamlPanelsC
+    $script:MainWindowXaml = $script:XamlHead + $script:XamlPanelsA + $script:XamlPanelsD + $script:XamlPanelsC
     $reader = [System.Xml.XmlNodeReader]::new([xml]$script:MainWindowXaml)
     $window = [System.Windows.Markup.XamlReader]::Load($reader)
     $global:MainWindow = $window
     $window.Title = "{0} v{1}" -f $global:AppName,$global:AppVersion
 
     # Para-quedas global: sem isso, qualquer excecao nao tratada dentro de um
-    # Add_Click (ex.: winget indisponivel, servidor de impressao inacessivel,
+    # Add_Click (ex.: winget indisponivel, rede inacessivel,
     # etc.) propaga pro Dispatcher do WPF e derruba o processo inteiro sem
     # aviso - e exatamente o "a ferramenta fecha sozinha" que acontecia antes
     # desta linha existir. Mostra o erro e mantem a janela aberta.
@@ -4820,7 +4189,6 @@ function Show-MainWindow {
         Drivers   = $window.FindName("PanelDrivers")
         Diagnostico = $window.FindName("PanelDiagnostico")
         Rede      = $window.FindName("PanelRede")
-        Impressao = $window.FindName("PanelImpressao")
         Limpeza   = $window.FindName("PanelLimpeza")
         Ferramentas = $window.FindName("PanelFerramentas")
         Logs      = $window.FindName("PanelLogs")
@@ -4832,14 +4200,13 @@ function Show-MainWindow {
         Drivers   = $window.FindName("NavDrivers")
         Diagnostico = $window.FindName("NavDiagnostico")
         Rede      = $window.FindName("NavRede")
-        Impressao = $window.FindName("NavImpressao")
         Limpeza   = $window.FindName("NavLimpeza")
         Ferramentas = $window.FindName("NavFerramentas")
         Logs      = $window.FindName("NavLogs")
     }
     $panelTitles = @{
         Inicio="Inicio"; Checklist="Checklist"; Instalar="Instalar Aplicativos"; Drivers="Drivers"
-        Diagnostico="Diagnostico"; Rede="Rede"; Impressao="Impressao"; Limpeza="Limpeza e Otimizacao"
+        Diagnostico="Diagnostico"; Rede="Rede"; Limpeza="Limpeza e Otimizacao"
         Ferramentas="Ferramentas"; Logs="Logs"
     }
     # Scriptblock (nao function aninhada) - funcoes definidas dentro de outra
@@ -4874,12 +4241,11 @@ function Show-MainWindow {
 
     $gridAtalhos = $window.FindName("GridAtalhos")
     $homeShortcuts = @(
-        @{ Key="Checklist";   Title="Checklist";            Desc="Formatacao e configuracao passo a passo";                     Categoria="Setup";         Mono="CK"; Cor="#4C6FFF" }
+        @{ Key="Checklist";   Title="Checklist";            Desc="Roteiro de preparacao, do jeito da sua empresa";                     Categoria="Setup";         Mono="CK"; Cor="#4C6FFF" }
         @{ Key="Instalar";    Title="Instalar Aplicativos";  Desc="Lista padrao, busca winget/choco e Pacote Extra";             Categoria="Instalacao";    Mono="IN"; Cor="#22C55E" }
         @{ Key="Drivers";     Title="Drivers";               Desc="Escaneia e baixa drivers faltantes (Snappy Driver Installer)"; Categoria="Instalacao";    Mono="DR"; Cor="#F97316" }
         @{ Key="Diagnostico"; Title="Diagnostico";           Desc="Relatorio do sistema, hardware, drivers e eventos";         Categoria="Diagnostico";   Mono="DG"; Cor="#2563EB" }
         @{ Key="Rede";        Title="Rede";                  Desc="DNS, IP, Winsock, Wi-Fi, conexoes e unidades mapeadas";       Categoria="Diagnostico";   Mono="RD"; Cor="#0EA5E9" }
-        @{ Key="Impressao";   Title="Impressao";             Desc="Spooler, monitor SNMP e gerenciamento de impressoras";        Categoria="Equipamentos";  Mono="IP"; Cor="#7C6FFA" }
         @{ Key="Limpeza";     Title="Limpeza e Otimizacao";  Desc="Limpeza de arquivos, reparos do Windows e desempenho";        Categoria="Manutencao";    Mono="LO"; Cor="#14B8A6" }
         @{ Key="Ferramentas"; Title="Ferramentas";           Desc="Desinstalador seguro, impressao e configuracoes da ferramenta"; Categoria="Avancado";      Mono="FR"; Cor="#EF4444" }
         @{ Key="Logs";        Title="Logs";                  Desc="Historico de acoes e erros da ferramenta";                    Categoria="Historico";     Mono="LG"; Cor="#6B7280" }
@@ -4980,7 +4346,7 @@ function Show-MainWindow {
         }
     }.GetNewClosure())
 
-    # ---- Checklist (Formatacao/Configuracao) ----
+    # ---- Checklist ----
     $spChecklistLeft       = $window.FindName("SpChecklistLeft")
     $spChecklistRight      = $window.FindName("SpChecklistRight")
     $txtChecklistProgresso = $window.FindName("TxtChecklistProgresso")
@@ -4991,8 +4357,7 @@ function Show-MainWindow {
     # Add_Click criado dentro de $BuildChecklistColumn - closure criada
     # durante a execucao de outra closure. Variaveis locais capturadas via
     # GetNewClosure() nao propagam de forma confiavel nesse cenario de
-    # closure-dentro-de-closure (mesma armadilha de $script: dentro de
-    # closures, ver notas gerais do projeto).
+    # closure-dentro-de-closure.
     $global:UpdateChecklistProgressRef = {
         $total = $global:ChecklistCheckboxes.Count
         $done  = @($global:ChecklistCheckboxes | Where-Object { $_.IsChecked }).Count
@@ -5003,7 +4368,7 @@ function Show-MainWindow {
     # de recursao, pra evitar o problema classico de scriptblock recursivo com
     # GetNewClosure() (a closure capturaria a propria variavel antes dela
     # existir).
-    $BuildChecklistColumn = {
+    $global:BuildChecklistColumnRef = {
         param($Parent,[object[]]$Items)
         foreach ($item in $Items) {
             $cb = New-Object System.Windows.Controls.CheckBox
@@ -5041,14 +4406,34 @@ function Show-MainWindow {
         }
     }.GetNewClosure()
 
-    $checklistDef = @(Get-ChecklistDefinition)
-    & $BuildChecklistColumn -Parent $spChecklistLeft  -Items @($checklistDef[0..5])
-    & $BuildChecklistColumn -Parent $spChecklistRight -Items @($checklistDef[6..7])
-    & $global:UpdateChecklistProgressRef
+    # Monta (ou remonta, depois de editar) as duas colunas, dividindo as etapas
+    # para que fiquem com tamanho parecido.
+    $global:RebuildChecklistRef = {
+        $spChecklistLeft.Children.Clear(); $spChecklistRight.Children.Clear()
+        $global:ChecklistCheckboxes = @()
+        $def = @(Get-ChecklistDefinition)
+        $total = 0; foreach ($e in $def) { $total += 1 + @($e.Children).Count }
+        $esq = @(); $dir = @(); $soma = 0
+        foreach ($e in $def) {
+            if ($soma -lt ($total / 2)) { $esq += $e } else { $dir += $e }
+            $soma += 1 + @($e.Children).Count
+        }
+        & $global:BuildChecklistColumnRef -Parent $spChecklistLeft -Items $esq
+        if ($dir.Count -gt 0) { & $global:BuildChecklistColumnRef -Parent $spChecklistRight -Items $dir }
+        $spChecklistRight.Parent.Visibility = if ($dir.Count -gt 0) { "Visible" } else { "Collapsed" }
+        & $global:UpdateChecklistProgressRef
+    }.GetNewClosure()
+    & $global:RebuildChecklistRef
+
+    $window.FindName("BtnEditarChecklist").Add_Click({
+        try {
+            if (Show-ChecklistEditorDialog) { & $global:RebuildChecklistRef; Set-Status "Checklist atualizado." "SUCCESS" }
+        } catch { Write-Log -Message ("[CHECKLIST] Falha ao editar: {0}" -f $_.Exception.Message) -Level "ERROR"; Show-ErrorBox $_.Exception.Message }
+    }.GetNewClosure())
 
     $window.FindName("BtnResetarChecklist").Add_Click({
         try {
-            if (-not (Confirm-Action "Isso vai desmarcar todos os itens do checklist. Deseja continuar?" "Resetar Checklist")) { return }
+            if (-not (Confirm-Action "Isso vai desmarcar todos os itens do checklist. Deseja continuar?" "Desmarcar Tudo")) { return }
             $global:ChecklistState = @{}
             Save-ChecklistState -State $global:ChecklistState
             foreach ($cb in $global:ChecklistCheckboxes) { $cb.IsChecked = $false }
@@ -5085,11 +4470,6 @@ function Show-MainWindow {
         $btn = $window.FindName("BtnInstalarChoco"); $btn.IsEnabled = $false
         try { Install-ChocolateyPackageManager; & $RefreshPkgMgrStatus } finally { $btn.IsEnabled = $true }
     }.GetNewClosure())
-    $window.FindName("BtnAbrirUtilitarios").Add_Click({
-        try { Start-Process "https://drive.google.com/drive/folders/1JaT4OOO1jjLzdyd6D_iz8d2AfK5M39X1?usp=sharing" }
-        catch { Show-Warning "Nao foi possivel abrir a pasta de Utilitarios." }
-    }.GetNewClosure())
-
     $spApps = $window.FindName("SpAppsList")
     $appCheckboxes = @()
     foreach ($app in $global:AppsList) {
@@ -5231,118 +4611,6 @@ function Show-MainWindow {
         Show-Info ("Instalacao concluida. Relatorio salvo em:`n{0}" -f $path)
     }.GetNewClosure())
 
-
-    # ---- Impressao ----
-    $window.FindName("BtnSpooler").Add_Click({ Reset-PrintSpooler }.GetNewClosure())
-    $dgImpressoras = $window.FindName("DgImpressoras")
-    $txtPesquisaImpressoras = $window.FindName("TxtPesquisaImpressoras")
-    $btnFiltroTodos   = $window.FindName("BtnFiltroTodos")
-    $btnFiltroOnline  = $window.FindName("BtnFiltroOnline")
-    $btnFiltroOffline = $window.FindName("BtnFiltroOffline")
-    $txtStatTotal   = $window.FindName("TxtStatTotal")
-    $txtStatOnline  = $window.FindName("TxtStatOnline")
-    $txtStatOffline = $window.FindName("TxtStatOffline")
-    $txtUltimaAtualizacao = $window.FindName("TxtUltimaAtualizacao")
-
-    $global:PrinterFiltroStatus = "Todos"
-
-    $UpdatePrinterStats = {
-        $lista = @($global:PrintersList)
-        $txtStatTotal.Text   = [string]$lista.Count
-        $txtStatOnline.Text  = [string]@($lista | Where-Object { $_.Status -eq "Online" }).Count
-        $txtStatOffline.Text = [string]@($lista | Where-Object { $_.Status -eq "Offline" }).Count
-        $txtUltimaAtualizacao.Text = "Atualizado em " + (Get-Date -Format "HH:mm:ss")
-    }.GetNewClosure()
-
-    $ApplyPrinterFilter = {
-        $texto = $txtPesquisaImpressoras.Text.Trim()
-        if ($texto -eq "Pesquisar impressora...") { $texto = "" }
-        $filtro = $global:PrinterFiltroStatus
-        $resultado = @($global:PrintersList) | Where-Object {
-            ($filtro -eq "Todos" -or $_.Status -eq $filtro) -and
-            ($texto -eq "" -or $_.Nome -match [regex]::Escape($texto) -or $_.IP -match [regex]::Escape($texto) -or $_.Modelo -match [regex]::Escape($texto))
-        }
-        $dgImpressoras.ItemsSource = @($resultado)
-    }.GetNewClosure()
-
-    $UpdatePrinterFilterUI = {
-        param([string]$Filtro)
-        $global:PrinterFiltroStatus = $Filtro
-        foreach ($pair in @(@{Btn=$btnFiltroTodos;Val="Todos"},@{Btn=$btnFiltroOnline;Val="Online"},@{Btn=$btnFiltroOffline;Val="Offline"})) {
-            $ativo = ($pair.Val -eq $Filtro)
-            $pair.Btn.Background = if ($ativo) { Get-ThemeBrush "BrushActiveNav" } else { Get-Brush "Transparent" }
-            $pair.Btn.Foreground = if ($ativo) { Get-ThemeBrush "BrushAccent" } else { Get-ThemeBrush "BrushTextMuted" }
-        }
-        & $ApplyPrinterFilter
-    }.GetNewClosure()
-
-    $btnFiltroTodos.Add_Click({ & $UpdatePrinterFilterUI -Filtro "Todos" }.GetNewClosure())
-    $btnFiltroOnline.Add_Click({ & $UpdatePrinterFilterUI -Filtro "Online" }.GetNewClosure())
-    $btnFiltroOffline.Add_Click({ & $UpdatePrinterFilterUI -Filtro "Offline" }.GetNewClosure())
-    $txtPesquisaImpressoras.Add_GotFocus({ if ($txtPesquisaImpressoras.Text -eq "Pesquisar impressora...") { $txtPesquisaImpressoras.Text = "" } }.GetNewClosure())
-    $txtPesquisaImpressoras.Add_LostFocus({ if ([string]::IsNullOrWhiteSpace($txtPesquisaImpressoras.Text)) { $txtPesquisaImpressoras.Text = "Pesquisar impressora..." } }.GetNewClosure())
-    $txtPesquisaImpressoras.Add_TextChanged({ & $ApplyPrinterFilter }.GetNewClosure())
-
-    # Um unico handler no DataGrid capta o clique de qualquer botao de acao
-    # dentro do DataTemplate de cada linha (eles nao existem no momento em que
-    # o codigo roda - so sao criados pelo WPF quando a linha e desenhada -
-    # entao precisam ser capturados via bubbling do evento Click, nao via
-    # Add_Click direto).
-    $printerActionHandler = {
-        param($senderObj,$e)
-        $btn = $e.OriginalSource
-        if ($btn -isnot [System.Windows.Controls.Button]) { return }
-        $printer = $btn.DataContext
-        if ($null -eq $printer) { return }
-        switch ([string]$btn.Tag) {
-            "Detalhes" { Show-PrinterDetailsDialog -Printer $printer }
-            "Web" {
-                if ([string]$printer.IP -match '^\d+\.\d+\.\d+\.\d+$') {
-                    try { Start-Process ("http://{0}" -f $printer.IP) } catch { Show-Warning "Nao foi possivel abrir o IP no navegador." }
-                } else { Show-Warning "Esta impressora nao tem um IP valido conhecido." }
-            }
-            "Teste"  { Invoke-PrintTestPage -Nome ([string]$printer.Nome) }
-            "Driver" { Show-DriverPopupSimplificado -Nome ([string]$printer.Nome) -Modelo ([string]$printer.Modelo) -IP ([string]$printer.IP) }
-        }
-    }.GetNewClosure()
-    $dgImpressoras.AddHandler([System.Windows.Controls.Button]::ClickEvent, [System.Windows.RoutedEventHandler]$printerActionHandler)
-
-    $ExecutarScan = {
-        param([bool]$Silencioso)
-        $overlay = $null
-        if (-not $Silencioso) {
-            $btnEscanearRef = $window.FindName("BtnEscanear")
-            $btnEscanearRef.IsEnabled = $false
-            $overlay = Show-BusyOverlay -Text "Escaneando impressoras..."
-        }
-        try {
-            $resultado = Get-ImpressorasRede
-            $global:PrintersList.Clear()
-            foreach ($r in $resultado) { [void]$global:PrintersList.Add($r) }
-            & $ApplyPrinterFilter
-            & $UpdatePrinterStats
-        } catch {
-            Write-Log -Message ("[PRINT] Falha ao escanear: {0}" -f $_.Exception.Message) -Level "ERROR"
-            if (-not $Silencioso) { Show-ErrorBox ("Falha ao escanear a rede de impressoras.`n`n{0}" -f $_.Exception.Message) }
-        } finally {
-            Close-BusyOverlay -Overlay $overlay
-            if (-not $Silencioso) { $window.FindName("BtnEscanear").IsEnabled = $true }
-        }
-    }.GetNewClosure()
-
-    $window.FindName("BtnEscanear").Add_Click({ & $ExecutarScan -Silencioso $false }.GetNewClosure())
-    $window.FindName("BtnConfigServidor").Add_Click({
-        $salvou = Show-ConfigurarServidorDialog
-        if ($salvou -and $global:PrinterRefreshTimer -ne $null) {
-            $cfgNovo = Get-PrinterConfig
-            $global:PrinterRefreshTimer.Interval = [TimeSpan]::FromMinutes([double]$cfgNovo.TempoRefreshMinutos)
-        }
-    }.GetNewClosure())
-    $window.FindName("BtnExportarCsv").Add_Click({
-        if ($global:PrintersList.Count -eq 0) { Show-Warning "Nenhuma impressora para exportar. Clique em 'Escanear Rede' primeiro."; return }
-        $path = Export-PrintersCsv -Printers @($global:PrintersList)
-        Show-Info ("CSV exportado em:`n{0}" -f $path)
-    }.GetNewClosure())
 
     # ---- Diagnostico ----
     $diagSubPanels = @{
@@ -5486,13 +4754,6 @@ function Show-MainWindow {
     $window.FindName("BtnMapearUnidade").Add_Click({ Show-MapNetworkDriveDialog }.GetNewClosure())
     $window.FindName("BtnVerUnidadesMapeadas").Add_Click({ Show-TextResultDialog -Title "Unidades Mapeadas" -Text (Get-MappedDrivesInfo) }.GetNewClosure())
 
-    $global:PrinterRefreshTimer = New-Object System.Windows.Threading.DispatcherTimer
-    $global:PrinterRefreshTimer.Add_Tick({
-        try { & $ExecutarScan -Silencioso $true; Write-Log -Message "[PRINT] Atualizacao automatica concluida." -Level "INFO" }
-        catch { Write-Log -Message ("[PRINT] Falha na atualizacao automatica: {0}" -f $_.Exception.Message) -Level "WARN" }
-    }.GetNewClosure())
-
-    & $UpdatePrinterFilterUI -Filtro "Todos"
     & $ShowSection -Key "Inicio"
 
     $window.Add_ContentRendered({
@@ -5516,14 +4777,10 @@ function Show-MainWindow {
         $txtHomeChoco.Text    = if ($global:HasChoco)    { "Instalado" } else { "Nao instalado" }
         $tbCpu.Text = "CPU N/A"; $tbRam.Text = "RAM N/A"; $tbDisk.Text = "Disco N/A"
         $statsTimer.Start()
-        $cfgInicial = Get-PrinterConfig
-        $global:PrinterRefreshTimer.Interval = [TimeSpan]::FromMinutes([double]$cfgInicial.TempoRefreshMinutos)
-        $global:PrinterRefreshTimer.Start()
     }.GetNewClosure())
 
     $window.Add_Closed({
         try { $statsTimer.Stop() } catch {}
-        try { $global:PrinterRefreshTimer.Stop() } catch {}
     }.GetNewClosure())
 
     [void]$window.ShowDialog()

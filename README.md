@@ -42,15 +42,14 @@ O Windows vai pedir permissão de administrador. Você pode recusar: a ferrament
 
 | | |
 |---|---|
-| **Checklist** | Roteiro de preparação e entrega do computador, com o progresso salvo na máquina |
+| **Checklist** | Roteiro de preparação e entrega do computador, que cada empresa pode editar do seu jeito |
 | **Instalar aplicativos** | Lista padrão com os programas mais comuns, além de busca no winget e no Chocolatey |
 | **Pacote Extra** | Espaço para cadastrar os instaladores da sua empresa e instalar vários de uma vez |
 | **Drivers** | Busca de drivers com o Snappy Driver Installer Origin |
 | **Rede** | DNS, IP, Winsock, ping, Wi-Fi, conexões e unidades mapeadas |
-| **Impressão** | Reinício do spooler e monitor de impressoras com nível de toner via SNMP |
 | **Diagnóstico** | Relatório do sistema, hardware, drivers e eventos |
 | **Limpeza e otimização** | Arquivos temporários, cache, SFC, DISM, CHKDSK e análise de disco |
-| **Ferramentas** | Desinstalador que procura resíduos e deixa você revisar antes de apagar |
+| **Ferramentas** | Desinstalador que procura resíduos e deixa você revisar antes de apagar, e reinício da fila de impressão |
 | **Logs** | Histórico do que foi feito na máquina |
 
 <div align="center">
@@ -60,7 +59,8 @@ O Windows vai pedir permissão de administrador. Você pode recusar: a ferrament
 
 ## Do jeito da sua empresa
 
-Na aba **Instalar Aplicativos**, use **Adicionar** no Pacote Extra para cadastrar seus próprios instaladores `.exe` ou `.msi`. Em **Impressão**, informe o servidor de impressão da sua rede. Sem configurar nada, o OpenSDKit usa as impressoras do próprio computador.
+- **Checklist:** clique em **Editar Checklist** e escreva as etapas da sua empresa, uma por linha. Com **Exportar** e **Importar**, toda a equipe usa o mesmo roteiro.
+- **Pacote Extra:** na aba **Instalar Aplicativos**, use **Adicionar** para cadastrar seus próprios instaladores `.exe` ou `.msi`.
 
 As configurações ficam só na máquina, em `C:\ProgramData\OpenSDKit`.
 
@@ -72,7 +72,7 @@ As configurações ficam só na máquina, em `C:\ProgramData\OpenSDKit`.
 
 ## Em desenvolvimento
 
-O OpenSDKit está na versão 0.1 e vai mudar bastante. Encontrou um problema ou tem uma ideia que ajudaria no seu dia a dia? [Abra uma issue](https://github.com/Dan-Vaz/OpenSDKit/issues). Sugestões de quem está no atendimento são as mais valiosas.
+O OpenSDKit está na versão 0.2 e vai mudar bastante. Encontrou um problema ou tem uma ideia que ajudaria no seu dia a dia? [Abra uma issue](https://github.com/Dan-Vaz/OpenSDKit/issues). Sugestões de quem está no atendimento são as mais valiosas.
 
 ## Quem fez
 
