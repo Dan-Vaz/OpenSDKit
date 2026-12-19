@@ -29,8 +29,10 @@ O OpenSDKit nasceu dessa rotina. O nome vem de *Open Service Desk Kit*: um kit a
 Abra o PowerShell e cole:
 
 ```powershell
-irm https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1 | iex
+irm https://tinyurl.com/opensdkit | iex
 ```
+
+O link curto aponta para o arquivo [OpenSDKit.ps1](https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1) deste repositório. Se a sua rede bloquear encurtadores, use o endereço completo no lugar dele.
 
 Se preferir dar dois cliques, baixe o [OpenSDKit.bat](OpenSDKit.bat). Nos dois casos, você abre sempre a versão mais recente.
 
