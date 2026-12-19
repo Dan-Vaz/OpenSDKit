@@ -14,7 +14,9 @@ Gratuito, de código aberto e sem instalar nada na máquina.
 [![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-22C55E)](LICENSE)
 ![Em desenvolvimento](https://img.shields.io/badge/status-em%20desenvolvimento-F59E0B)
 
-### Um comando, em qualquer computador com Windows 10 ou 11
+## ⚡ Execute agora pelo PowerShell
+
+**Abra o PowerShell, cole este comando e aperte Enter:**
 
 </div>
 
@@ -24,8 +26,8 @@ irm https://tinyurl.com/opensdkit | iex
 
 <div align="center">
 
-Abra o **PowerShell**, cole a linha acima e aperte **Enter**.<br>
-Só precisa de internet, e você abre sempre a versão mais recente.
+Funciona em **qualquer computador com Windows 10 ou 11** e internet.<br>
+Não precisa baixar nem instalar nada, e abre sempre a versão mais recente.
 
 <img src="docs/img/inicio.png" width="850" alt="Tela inicial do OpenSDKit">
 
@@ -39,13 +41,27 @@ O OpenSDKit nasceu dessa rotina. O nome vem de *Open Service Desk Kit*: um kit a
 
 ## Três jeitos de abrir
 
-| | Quando usar |
-|---|---|
-| **Comando no PowerShell** | Em qualquer computador, sem baixar nada antes |
-| **[OpenSDKit.exe](https://github.com/Dan-Vaz/OpenSDKit/raw/main/OpenSDKit.exe)** | Atalho com ícone, para deixar na área de trabalho ou no pendrive |
-| **[OpenSDKit.bat](OpenSDKit.bat)** | O mesmo atalho em texto simples, para quem prefere ler antes de abrir |
+### 1. Comando no PowerShell (recomendado)
 
-Os três abrem a versão mais recente e precisam de internet.
+Clique no menu **Iniciar**, digite **PowerShell**, abra e cole:
+
+```powershell
+irm https://tinyurl.com/opensdkit | iex
+```
+
+Serve para qualquer computador, sem baixar nada antes.
+
+### 2. Atalho com ícone
+
+Baixe o **[OpenSDKit.exe](https://github.com/Dan-Vaz/OpenSDKit/raw/main/OpenSDKit.exe)** e dê dois cliques. Bom para deixar na área de trabalho ou no pendrive.
+
+### 3. Atalho em texto simples
+
+Baixe o **[OpenSDKit.bat](OpenSDKit.bat)** e dê dois cliques. Para quem prefere ler o conteúdo antes de abrir.
+
+### Bom saber
+
+Os três abrem a mesma ferramenta, sempre na versão mais recente, e precisam de internet.
 
 - **Permissão de administrador:** o Windows vai pedir. Você pode recusar: a ferramenta abre do mesmo jeito, só com as ações administrativas bloqueadas.
 - **Aviso no .exe:** ele não tem assinatura digital, então o Windows ou o antivírus pode alertar. O código dele está em [atalho/OpenSDKit.cs](atalho/OpenSDKit.cs). Se a sua empresa bloquear, use o comando.
