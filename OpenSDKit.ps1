@@ -1,13 +1,13 @@
 # ==============================================================================
-# DeskKit - a caixa de ferramentas do Service Desk
-# Criado por Daniel Vaz - https://github.com/Dan-Vaz/deskkit
+# OpenSDKit - a caixa de ferramentas do Service Desk
+# Criado por Daniel Vaz - https://github.com/Dan-Vaz/OpenSDKit
 # Licenca MIT.
 #
 # Instalacao, preparacao, diagnostico, limpeza e suporte para Windows em uma
 # unica janela (PowerShell + WPF), sem instalar nada na maquina.
 #
 # Como abrir, no PowerShell:
-#   irm https://raw.githubusercontent.com/Dan-Vaz/deskkit/main/DeskKit.ps1 | iex
+#   irm https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1 | iex
 #
 # Este arquivo precisa continuar em ASCII puro, sem BOM, com CRLF.
 # ==============================================================================
@@ -16,7 +16,7 @@
 
 param(
     [switch]$Silent,
-    [string]$SourceUrl = $env:DESKKIT_URL,
+    [string]$SourceUrl = $env:OPENSDKIT_URL,
     [switch]$NoElevatePrompt
 )
 
@@ -48,18 +48,18 @@ try {
 # arquivo "em execucao" - o host do PowerShell ja leu o conteudo inteiro antes
 # de qualquer linha comecar a rodar, entao apagar o arquivo em disco nao afeta
 # o restante da execucao.
-if ($PSCommandPath -and (Split-Path -Path $PSCommandPath -Leaf) -match '^deskkit_relaunch_') {
+if ($PSCommandPath -and (Split-Path -Path $PSCommandPath -Leaf) -match '^opensdkit_relaunch_') {
     try { Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue } catch {}
 }
 
 # ==============================================================================
 # CONFIGURACAO GLOBAL
 # ==============================================================================
-$global:AppName       = "DeskKit"
+$global:AppName       = "OpenSDKit"
 $global:AppVersion    = "0.1.0"
 # Fonte oficial: o arquivo da branch main. E usada para checar atualizacao e
 # para reabrir a ferramenta como Administrador quando ela e aberta pelo comando.
-$global:CanonicalSourceUrl = "https://raw.githubusercontent.com/Dan-Vaz/deskkit/main/DeskKit.ps1"
+$global:CanonicalSourceUrl = "https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1"
 $global:FallbackSourceUrl = $global:CanonicalSourceUrl
 $global:SchemaVersion = 1
 $global:ExtraSchemaVersion = 1
@@ -67,7 +67,7 @@ $global:ExtraSchemaVersion = 1
 # mostradas de uma vez so antes da janela abrir (Show-ConfigPermissionWarning).
 # Existe porque essa falha era 100% invisivel - ver Test-SchemaWriteLanded.
 $global:ConfigWriteFailures = New-Object System.Collections.ArrayList
-$global:BasePath      = Join-Path $env:ProgramData "DeskKit"
+$global:BasePath      = Join-Path $env:ProgramData "OpenSDKit"
 $global:ConfigPath    = Join-Path $global:BasePath  "Config"
 $global:AssetsPath    = Join-Path $global:BasePath  "Assets"
 $global:ReportsPath   = Join-Path $global:BasePath  "Relatorios"
@@ -77,9 +77,9 @@ $global:PrinterConfigFile = Join-Path $global:ConfigPath "printers_config.json"
 $global:PrinterCacheFile  = Join-Path $global:BasePath   "printers_cache.json"
 $global:UiPrefsFile   = Join-Path $global:ConfigPath "ui_prefs.json"
 $global:ChecklistStateFile = Join-Path $global:ConfigPath "checklist_state.json"
-$global:LogFile       = Join-Path $global:BasePath   "deskkit.log"
-$global:LogoFile      = Join-Path $global:AssetsPath "deskkit.png"
-$global:IconFile      = Join-Path $global:AssetsPath "deskkit.ico"
+$global:LogFile       = Join-Path $global:BasePath   "opensdkit.log"
+$global:LogoFile      = Join-Path $global:AssetsPath "opensdkit.png"
+$global:IconFile      = Join-Path $global:AssetsPath "opensdkit.ico"
 $global:FormIcon      = $null
 
 # O pacote "AnyDesk.AnyDesk" do winget falha com frequencia com "Installer
@@ -210,7 +210,7 @@ function Write-Log {
 #
 # O arquivo temporario se autodeleta assim que carregado (ver bloco logo apos
 # o param() deste mesmo script, no topo do arquivo) - condicionado ao nome
-# comecar com "deskkit_relaunch_", entao nunca dispara na execucao normal via
+# comecar com "opensdkit_relaunch_", entao nunca dispara na execucao normal via
 # iex (onde $PSCommandPath fica vazio, testado isoladamente).
 function Start-SelfRelaunch {
     param(
@@ -224,7 +224,7 @@ function Start-SelfRelaunch {
         Write-Log -Message ("[RELAUNCH] Falha ao baixar de {0}: {1}" -f $Url,$_.Exception.Message) -Level "ERROR"
         return $false
     }
-    $tempFile = Join-Path $env:TEMP ("deskkit_relaunch_{0}.ps1" -f [guid]::NewGuid().ToString("N").Substring(0,8))
+    $tempFile = Join-Path $env:TEMP ("opensdkit_relaunch_{0}.ps1" -f [guid]::NewGuid().ToString("N").Substring(0,8))
     try {
         # ASCII sem BOM, mesma regra do arquivo inteiro - o
         # conteudo baixado ja e ASCII puro, aqui e so garantir que a gravacao
@@ -262,7 +262,7 @@ function Request-AdminElevation {
     if (-not $SilentMode) { $shouldElevate = Confirm-Action $message "Permissao administrativa necessaria" }
     if (-not $shouldElevate) { return $false }
     try {
-        return (Start-SelfRelaunch -Url $Url -Elevated -EnvVars @{ DESKKIT_URL = $Url })
+        return (Start-SelfRelaunch -Url $Url -Elevated -EnvVars @{ OPENSDKIT_URL = $Url })
     } catch {
         # Cancelar o UAC (fechar a janela ou nao digitar credencial) NAO e erro,
         # e escolha do tecnico - mostrar caixa vermelha de falha aqui so confunde.
@@ -290,7 +290,7 @@ function Request-AdminElevation {
 # permite ao Request-AdminElevation se re-executar via UAC.
 if ([string]::IsNullOrWhiteSpace($SourceUrl)) {
     $SourceUrl = $global:FallbackSourceUrl
-    Write-Log -Message ("[ELEVATE] DESKKIT_URL ausente - usando a fonte padrao: {0}" -f $SourceUrl) -Level "WARN"
+    Write-Log -Message ("[ELEVATE] OPENSDKIT_URL ausente - usando a fonte padrao: {0}" -f $SourceUrl) -Level "WARN"
 }
 
 # ==============================================================================
@@ -302,7 +302,7 @@ if ([string]::IsNullOrWhiteSpace($SourceUrl)) {
 function Update-ToLatestIfOutdated {
     # Guarda contra loop: a instancia relancada nao checa de novo. Sem isso,
     # qualquer divergencia persistente de versao viraria relancamento infinito.
-    if ($env:DESKKIT_UPDATE_CHECKED -eq "1") { return }
+    if ($env:OPENSDKIT_UPDATE_CHECKED -eq "1") { return }
     $relancar = $false
     try {
         $req = [Net.HttpWebRequest]::Create($global:CanonicalSourceUrl)
@@ -322,7 +322,7 @@ function Update-ToLatestIfOutdated {
             if ($remota -gt $local) {
                 Write-Log -Message ("[UPDATE] Versao local {0} desatualizada - relancando da fonte canonica na {1}." -f $local,$remota) -Level "WARN"
                 Write-Host ("Atualizando da versao {0} para {1}..." -f $local,$remota) -ForegroundColor Cyan
-                $envVars = @{ DESKKIT_UPDATE_CHECKED = "1"; DESKKIT_URL = $global:CanonicalSourceUrl }
+                $envVars = @{ OPENSDKIT_UPDATE_CHECKED = "1"; OPENSDKIT_URL = $global:CanonicalSourceUrl }
                 $relancar = (Start-SelfRelaunch -Url $global:CanonicalSourceUrl -EnvVars $envVars)
             }
         }
@@ -441,9 +441,9 @@ function ConvertTo-ProcessArgumentString {
 # da ferramenta. Estas APIs restauram e ativam a janela do processo do
 # instalador. Carregado uma unica vez (guarda por PSTypeName evita erro de
 # re-definicao em iex).
-if (-not ([System.Management.Automation.PSTypeName]'DeskKit.Win32').Type) {
+if (-not ([System.Management.Automation.PSTypeName]'OpenSDKit.Win32').Type) {
     try {
-        Add-Type -Namespace DeskKit -Name Win32 -MemberDefinition @'
+        Add-Type -Namespace OpenSDKit -Name Win32 -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
@@ -456,18 +456,18 @@ if (-not ([System.Management.Automation.PSTypeName]'DeskKit.Win32').Type) {
 function Set-WindowForeground {
     param($Proc,[int]$TimeoutSeconds=15)
     if ($null -eq $Proc) { return }
-    if (-not ([System.Management.Automation.PSTypeName]'DeskKit.Win32').Type) { return }
+    if (-not ([System.Management.Automation.PSTypeName]'OpenSDKit.Win32').Type) { return }
     $swFG = [System.Diagnostics.Stopwatch]::StartNew()
     while ($swFG.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         $h = [IntPtr]::Zero
         try { $Proc.Refresh(); if (-not $Proc.HasExited) { $h = $Proc.MainWindowHandle } } catch { break }
         if ($h -ne [IntPtr]::Zero) {
             try {
-                [DeskKit.Win32]::ShowWindow($h, 9) | Out-Null                              # SW_RESTORE
-                [DeskKit.Win32]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,0x0003) | Out-Null   # HWND_TOPMOST | NOMOVE|NOSIZE
-                [DeskKit.Win32]::SetWindowPos($h,[IntPtr](-2),0,0,0,0,0x0003) | Out-Null   # HWND_NOTOPMOST
-                [DeskKit.Win32]::BringWindowToTop($h) | Out-Null
-                [DeskKit.Win32]::SetForegroundWindow($h) | Out-Null
+                [OpenSDKit.Win32]::ShowWindow($h, 9) | Out-Null                              # SW_RESTORE
+                [OpenSDKit.Win32]::SetWindowPos($h,[IntPtr](-1),0,0,0,0,0x0003) | Out-Null   # HWND_TOPMOST | NOMOVE|NOSIZE
+                [OpenSDKit.Win32]::SetWindowPos($h,[IntPtr](-2),0,0,0,0,0x0003) | Out-Null   # HWND_NOTOPMOST
+                [OpenSDKit.Win32]::BringWindowToTop($h) | Out-Null
+                [OpenSDKit.Win32]::SetForegroundWindow($h) | Out-Null
             } catch {}
             return
         }
@@ -553,7 +553,7 @@ function Wait-ProcessResponsive {
     # -HideWindow (opcional, default off): oculta a janela principal do
     # processo a cada tick, pra impedir que um usuario logado clique em
     # Cancelar no meio de uma desinstalacao silenciosa. Reusa o mesmo
-    # [DeskKit.Win32]::ShowWindow ja registrado por Set-WindowForeground.
+    # [OpenSDKit.Win32]::ShowWindow ja registrado por Set-WindowForeground.
     param([Parameter(Mandatory=$true)]$Process,[int]$TimeoutSeconds=1800,[string]$BusyText="Executando...",[switch]$HideWindow)
     $overlay = $null
     try {
@@ -564,12 +564,12 @@ function Wait-ProcessResponsive {
         $overlay.FindName("TxtLoadingStatus").Text = $BusyText
     } catch { $overlay = $null }
 
-    $podeOcultar = $HideWindow -and ([System.Management.Automation.PSTypeName]'DeskKit.Win32').Type
+    $podeOcultar = $HideWindow -and ([System.Management.Automation.PSTypeName]'OpenSDKit.Win32').Type
     $ocultarJanela = {
         if (-not $Process.HasExited) {
             try {
                 $Process.Refresh()
-                if ($Process.MainWindowHandle -ne [IntPtr]::Zero) { [DeskKit.Win32]::ShowWindow($Process.MainWindowHandle, 0) | Out-Null }  # SW_HIDE
+                if ($Process.MainWindowHandle -ne [IntPtr]::Zero) { [OpenSDKit.Win32]::ShowWindow($Process.MainWindowHandle, 0) | Out-Null }  # SW_HIDE
             } catch {}
         }
     }.GetNewClosure()
@@ -630,11 +630,11 @@ function Invoke-VisibleConsoleCommand {
         # "exit /b" no final reaplica esse valor como saida do cmd.exe
         # inteiro. Usa !VAR! (expansao adiada, ligada via /V:ON) em vez de
         # %VAR% porque numa linha /c unica o cmd.exe expande todo %VAR%
-        # de uma vez, ANTES de qualquer comando da cadeia rodar - "%DESKKIT_EL%"
+        # de uma vez, ANTES de qualquer comando da cadeia rodar - "%OPENSDKIT_EL%"
         # ficaria vazio mesmo depois do "set" (testado e confirmado). Caminho
         # completo do timeout.exe (nao so "timeout") pra nao depender da
         # ordem do PATH.
-        $tail  = " & set DESKKIT_EL=!ERRORLEVEL! & echo. & echo ============================== & echo Concluido - esta janela fecha sozinha em alguns segundos... & "+$quote+(Join-Path $env:WINDIR "System32\timeout.exe")+$quote+" /t 5 /nobreak>nul & exit /b !DESKKIT_EL!"
+        $tail  = " & set OPENSDKIT_EL=!ERRORLEVEL! & echo. & echo ============================== & echo Concluido - esta janela fecha sozinha em alguns segundos... & "+$quote+(Join-Path $env:WINDIR "System32\timeout.exe")+$quote+" /t 5 /nobreak>nul & exit /b !OPENSDKIT_EL!"
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName        = $env:ComSpec
         $psi.Arguments       = "/d /s /v:on /c "+$quote+$CommandLine+$tail+$quote
@@ -747,7 +747,7 @@ function Save-LogoIconFile {
 }
 
 # Desenha o icone em tempo de execucao: nenhuma imagem e baixada da internet.
-function New-DeskKitLogo {
+function New-OpenSDKitLogo {
     param([string]$Path)
     $bmp = New-Object System.Drawing.Bitmap(256,256)
     $g = [System.Drawing.Graphics]::FromImage($bmp)
@@ -772,7 +772,7 @@ function New-DeskKitLogo {
 function Initialize-BrandingAssets {
     try {
         Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
-        if (-not (Test-Path $global:LogoFile)) { New-DeskKitLogo -Path $global:LogoFile }
+        if (-not (Test-Path $global:LogoFile)) { New-OpenSDKitLogo -Path $global:LogoFile }
         if ((Test-Path $global:LogoFile) -and -not (Test-Path $global:IconFile)) {
             [void](Save-LogoIconFile -PngPath $global:LogoFile -IcoPath $global:IconFile)
         }
@@ -1257,7 +1257,7 @@ function Install-DirectApp {
     }
 
     $safeName = ($appName -replace '[^a-zA-Z0-9]','_')
-    $tempFile = Join-Path $env:TEMP ("deskkit_extra_{0}_{1}{2}" -f $safeName,[guid]::NewGuid().ToString("N").Substring(0,8),$ext)
+    $tempFile = Join-Path $env:TEMP ("opensdkit_extra_{0}_{1}{2}" -f $safeName,[guid]::NewGuid().ToString("N").Substring(0,8),$ext)
 
     try {
         Set-Status ("Baixando {0}..." -f $appName)
@@ -1456,7 +1456,7 @@ function Install-OfficeViaODT {
     $timeout = 5400
     try { if ($App.TimeoutSeconds -and [int]$App.TimeoutSeconds -gt 0) { $timeout = [int]$App.TimeoutSeconds } } catch {}
 
-    $workDir  = Join-Path $env:TEMP ("DeskKitOfficeODT_" + [guid]::NewGuid().ToString("N").Substring(0,8))
+    $workDir  = Join-Path $env:TEMP ("OpenSDKitOfficeODT_" + [guid]::NewGuid().ToString("N").Substring(0,8))
     $setupExe = Join-Path $workDir "setup.exe"
     $configXml = Join-Path $workDir "configuration.xml"
     try { New-Item -Path $workDir -ItemType Directory -Force | Out-Null } catch {
@@ -2256,8 +2256,8 @@ function Get-ImpressorasRede {
     # limitar isso e rodar num PROCESSO filho de verdade e matar o processo
     # (Process.Kill funciona mesmo com a thread presa em codigo nativo).
     $ports = $null; $printers = $null; $consultaOk = $false; $erroConsulta = ""
-    $tempOut = Join-Path $env:TEMP ("deskkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".json")
-    $tempScript = Join-Path $env:TEMP ("deskkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".ps1")
+    $tempOut = Join-Path $env:TEMP ("opensdkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".json")
+    $tempScript = Join-Path $env:TEMP ("opensdkit_printquery_" + [guid]::NewGuid().ToString("N").Substring(0,8) + ".ps1")
     $proc = $null
     try {
         $scriptBody = @'
@@ -2606,7 +2606,7 @@ function Show-PrinterDetailsDialog {
 $script:XamlHead = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="DeskKit" Height="760" Width="1240"
+        Title="OpenSDKit" Height="760" Width="1240"
         WindowStartupLocation="CenterScreen" Background="{DynamicResource BrushWindowBg}">
     <Window.Resources>
         <Style x:Key="NavGroupLabel" TargetType="TextBlock">
@@ -2803,7 +2803,7 @@ $script:XamlHead = @'
             <DockPanel>
                 <StackPanel DockPanel.Dock="Top" Margin="22,24,0,10">
                     <Image x:Name="LogoApp" Height="56" Stretch="Uniform" HorizontalAlignment="Left" Margin="0,0,0,10" Visibility="Collapsed"/>
-                    <TextBlock Text="DeskKit" Foreground="{DynamicResource BrushText}" FontSize="20" FontWeight="Bold"/>
+                    <TextBlock Text="OpenSDKit" Foreground="{DynamicResource BrushText}" FontSize="20" FontWeight="Bold"/>
                     <TextBlock Text="A caixa de ferramentas do Service Desk" Foreground="{DynamicResource BrushTextMuted}" FontSize="11" TextWrapping="Wrap"/>
                     <TextBlock x:Name="TxtVersaoSidebar" Text="" Foreground="{DynamicResource BrushTextFaint}" FontSize="10" Margin="0,4,0,0"/>
                     <TextBlock Text="por Daniel Vaz" Foreground="{DynamicResource BrushTextFaint}" FontSize="10" Margin="0,2,0,0"/>
@@ -3772,12 +3772,12 @@ function Invoke-BatteryReport {
 
 # ---- GERENCIADOR DE ITENS DE INICIALIZACAO ----
 # "Desativar" NUNCA apaga nada - move o valor de registro pra uma chave de
-# backup propria (HKCU:\Software\DeskKit\DisabledStartup) ou o
-# atalho pra uma subpasta "_DesativadoDeskKit" dentro da propria pasta
+# backup propria (HKCU:\Software\OpenSDKit\DisabledStartup) ou o
+# atalho pra uma subpasta "_DesativadoOpenSDKit" dentro da propria pasta
 # Inicializar (o Windows so roda atalhos direto na pasta, nao em
 # subpastas - isso ja desativa sem precisar apagar o arquivo). "Reativar"
 # desfaz exatamente isso.
-$global:StartupBackupKey = "HKCU:\Software\DeskKit\DisabledStartup"
+$global:StartupBackupKey = "HKCU:\Software\OpenSDKit\DisabledStartup"
 $global:StartupRegSources = @(
     @{ Path="HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; Tag="HKLM_Run" }
     @{ Path="HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run"; Tag="HKLM_Run32" }
@@ -3836,8 +3836,8 @@ function Get-DisabledStartupItems {
         }
     }
     foreach ($folderInfo in @(
-        @{ Path=(Join-Path ([Environment]::GetFolderPath('Startup')) "_DesativadoDeskKit"); Tag="Startup_User" }
-        @{ Path=(Join-Path ([Environment]::GetFolderPath('CommonStartup')) "_DesativadoDeskKit"); Tag="Startup_AllUsers" }
+        @{ Path=(Join-Path ([Environment]::GetFolderPath('Startup')) "_DesativadoOpenSDKit"); Tag="Startup_User" }
+        @{ Path=(Join-Path ([Environment]::GetFolderPath('CommonStartup')) "_DesativadoOpenSDKit"); Tag="Startup_AllUsers" }
     )) {
         if (Test-Path $folderInfo.Path) {
             Get-ChildItem -Path $folderInfo.Path -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
@@ -3863,7 +3863,7 @@ function Disable-StartupItem {
             if ($livePath) { Remove-ItemProperty -Path $livePath -Name $Item.Nome -ErrorAction SilentlyContinue }
         } else {
             $parentFolder = Split-Path $Item.CaminhoArquivo -Parent
-            $disabledFolder = Join-Path $parentFolder "_DesativadoDeskKit"
+            $disabledFolder = Join-Path $parentFolder "_DesativadoOpenSDKit"
             if (-not (Test-Path $disabledFolder)) { New-Item -Path $disabledFolder -ItemType Directory -Force | Out-Null }
             Move-Item -Path $Item.CaminhoArquivo -Destination $disabledFolder -Force
         }
@@ -4167,7 +4167,7 @@ function Start-SdioProcess {
     param([string]$ExePath)
     try {
         # Sem -Wait de proposito: o SDIO fica aberto pro tecnico trabalhar e a
-        # DeskKit continua utilizavel ao lado. O padrao "nao trava"
+        # OpenSDKit continua utilizavel ao lado. O padrao "nao trava"
         # do app vale pra processo que precisamos ESPERAR - aqui nao e o caso.
         $proc = Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath -Parent) -PassThru
         Write-Log -Message ("[DRIVERS] SDIO aberto (PID {0}): {1}" -f $proc.Id,$ExePath)
@@ -4184,7 +4184,7 @@ function Start-SdioProcess {
 function Invoke-DriverScanTool {
     if (-not $global:IsAdmin) { Show-Warning "Requer Administrador para instalar drivers."; return }
 
-    $destDir = Join-Path $env:TEMP ("deskkit_sdio_{0}" -f $global:SdioVersion)
+    $destDir = Join-Path $env:TEMP ("opensdkit_sdio_{0}" -f $global:SdioVersion)
 
     # Reaproveita a pasta se o SDIO ja foi baixado nesta maquina - sao ~12 MB
     # num download lento, repetir a cada clique seria cruel com o tecnico.
@@ -4201,7 +4201,7 @@ function Invoke-DriverScanTool {
     $msg += "Continuar?"
     if (-not (Confirm-Action $msg "Scan de Drivers")) { return }
 
-    $zipPath = Join-Path $env:TEMP ("deskkit_sdio_{0}.zip" -f [guid]::NewGuid().ToString("N").Substring(0,8))
+    $zipPath = Join-Path $env:TEMP ("opensdkit_sdio_{0}.zip" -f [guid]::NewGuid().ToString("N").Substring(0,8))
     Set-Status "Baixando o Snappy Driver Installer..."
     Write-Log -Message ("[DRIVERS] Download: {0}" -f $global:SdioDownloadUrl)
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls11 -bor [Net.SecurityProtocolType]::Tls
