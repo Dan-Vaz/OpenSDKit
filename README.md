@@ -76,9 +76,9 @@ Os três abrem a mesma ferramenta, sempre na versão mais recente, e precisam de
 | **Pacote Extra** | Espaço para cadastrar os instaladores da sua empresa e instalar vários de uma vez |
 | **Drivers** | Busca de drivers com o Snappy Driver Installer Origin |
 | **Rede** | DNS, IP, Winsock, ping, Wi-Fi, conexões e unidades mapeadas |
-| **Diagnóstico** | Relatório do sistema, hardware, drivers e eventos |
+| **Diagnóstico** | Relatório do sistema, hardware, drivers e os erros recentes registrados pelo Windows |
 | **Limpeza e otimização** | Arquivos temporários, cache, SFC, DISM, CHKDSK e análise de disco |
-| **Ferramentas** | Desinstalador que procura resíduos e deixa você revisar antes de apagar, e reinício da fila de impressão |
+| **Ferramentas** | Desinstalador que procura resíduos e só apaga o que você marcar, e reinício da fila de impressão |
 | **Logs** | Histórico do que foi feito na máquina |
 
 <div align="center">
@@ -98,6 +98,7 @@ O que você personaliza fica só naquele computador, em `C:\ProgramData\OpenSDKi
 
 - O código está todo em um arquivo, [OpenSDKit.ps1](OpenSDKit.ps1). Leia antes de executar, principalmente em ambiente corporativo.
 - Algumas ações apagam arquivos ou alteram o Windows. Teste em uma máquina de laboratório antes de usar em produção.
+- O winget e o Chocolatey só são instalados se você aceitar. Ao abrir, a ferramenta apenas verifica se eles existem.
 - Os programas instalados pertencem aos seus fabricantes. Confira se a licença de cada um permite o uso na sua empresa.
 
 ## Em desenvolvimento

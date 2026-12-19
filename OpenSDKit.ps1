@@ -56,7 +56,7 @@ if ($PSCommandPath -and (Split-Path -Path $PSCommandPath -Leaf) -match '^opensdk
 # CONFIGURACAO GLOBAL
 # ==============================================================================
 $global:AppName       = "OpenSDKit"
-$global:AppVersion    = "0.3.0"
+$global:AppVersion    = "0.3.1"
 # Fonte oficial: o arquivo da branch main. E usada para checar atualizacao e
 # para reabrir a ferramenta como Administrador quando ela e aberta pelo comando.
 $global:CanonicalSourceUrl = "https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1"
@@ -357,11 +357,17 @@ function Update-SessionPath {
     try {
         $machinePath = [Environment]::GetEnvironmentVariable("Path","Machine")
         $userPath    = [Environment]::GetEnvironmentVariable("Path","User")
-        $paths       = @($machinePath,$userPath,$env:Path) -join ";"
-        $chocoBin    = Join-Path $env:ProgramData "chocolatey\bin"
-        if ((Test-Path $chocoBin) -and ($paths -notlike "*$chocoBin*")) { $paths = $paths + ";" + $chocoBin }
+        $chocoBin       = Join-Path $env:ProgramData "chocolatey\bin"
         $wingetAliasDir = Join-Path $env:LOCALAPPDATA "Microsoft\WindowsApps"
-        if ((Test-Path $wingetAliasDir) -and ($paths -notlike "*$wingetAliasDir*")) { $paths = $paths + ";" + $wingetAliasDir }
+        $extras = @(@($chocoBin,$wingetAliasDir) | Where-Object { Test-Path $_ })
+        # Sem repetir pastas: esta funcao roda muitas vezes por sessao e, somando o
+        # PATH a ele mesmo, passava do limite do cmd.exe (8191 caracteres). Dai em
+        # diante ping, nslookup, netsh e outros "nao eram reconhecidos".
+        $vistos = @{}
+        $paths  = @(foreach ($dir in ((@($machinePath,$userPath,$env:Path) + $extras) -join ";").Split(";")) {
+            $chave = $dir.Trim().TrimEnd("\").ToLowerInvariant()
+            if ($chave -and -not $vistos.ContainsKey($chave)) { $vistos[$chave] = $true; $dir.Trim() }
+        }) -join ";"
         $env:Path = $paths
     } catch { Write-Log -Message ("Falha ao atualizar PATH: {0}" -f $_.Exception.Message) -Level "WARN" }
 }
@@ -1949,28 +1955,31 @@ function Install-ChocolateyPackageManager {
     } finally { if (Test-Path $tempScript) { Remove-Item $tempScript -Force -EA SilentlyContinue } }
 }
 
-# Verificacao automatica ao abrir a ferramenta: instala o Winget/Chocolatey se
-# estiverem ausentes, ou repara o Winget se estiver presente mas nao responder
-# (App Installer registrado incorretamente). Roda depois da janela principal
-# aparecer (Add_ContentRendered) - ShowDialog ja bombeia a fila de mensagens
-# durante o Wait-ProcessResponsive de cada instalacao, entao a janela fica
-# responsiva o tempo todo (mesmo padrao "nao trava" usado no resto do app).
-function Initialize-PackageManagersAutoFix {
-    if (-not $global:HasInternet) {
-        Write-Log -Message "[STARTUP] Sem internet - pulando verificacao automatica de Winget/Chocolatey." -Level "WARN"
-        return
+# Ao abrir, a ferramenta so verifica: nada e instalado nem reparado sem o tecnico
+# pedir. Quem precisar usa os botoes da aba ou responde a pergunta que aparece na
+# hora de instalar/buscar (Request-PackageManagers).
+function Write-PackageManagersStatus {
+    if (-not $global:HasWinget) { Write-Log -Message "[STARTUP] Winget nao encontrado. Use Instalar Winget na aba Instalar Aplicativos." -Level "WARN" }
+    elseif ([string]::IsNullOrWhiteSpace((Get-WingetVersion))) { Write-Log -Message "[STARTUP] Winget presente, mas nao respondeu. Use Reparar Winget na aba Instalar Aplicativos." -Level "WARN" }
+    if (-not $global:HasChoco) { Write-Log -Message "[STARTUP] Chocolatey nao encontrado. Use Instalar Chocolatey na aba Instalar Aplicativos." -Level "INFO" }
+}
+
+# Oferece o gerenciador que falta para os programas escolhidos. Recusar nao
+# impede nada: segue com o que houver. Devolve $true se perguntou algo.
+function Request-PackageManagers {
+    param([object[]]$Apps)
+    Update-Prerequisites
+    $perguntou = $false
+    if (-not $global:HasWinget -and @($Apps | Where-Object { [string]$_.Winget }).Count -gt 0) {
+        $perguntou = $true
+        Install-WingetPackageManager
     }
-    if (-not $global:HasWinget) {
-        Write-Log -Message "[STARTUP] Winget nao encontrado. Instalando automaticamente..." -Level "WARN"
-        Install-WingetPackageManager -Silent
-    } elseif ([string]::IsNullOrWhiteSpace((Get-WingetVersion))) {
-        Write-Log -Message "[STARTUP] Winget presente mas nao respondeu. Tentando reparar automaticamente..." -Level "WARN"
-        Repair-Winget | Out-Null
+    # Chocolatey so quando nao ha outro caminho: programa sem winget, ou winget ausente.
+    if (-not $global:HasChoco -and $global:IsAdmin -and @($Apps | Where-Object { [string]$_.Choco -and (-not $global:HasWinget -or -not [string]$_.Winget) }).Count -gt 0) {
+        $perguntou = $true
+        Install-ChocolateyPackageManager
     }
-    if ($global:IsAdmin -and -not $global:HasChoco) {
-        Write-Log -Message "[STARTUP] Chocolatey nao encontrado. Instalando automaticamente..." -Level "WARN"
-        Install-ChocolateyPackageManager -Silent
-    }
+    return $perguntou
 }
 
 # ==============================================================================
@@ -2837,6 +2846,7 @@ function Get-InstalledProgramsList {
                         Name        = [string]$_.DisplayName
                         Publisher   = [string]$_.Publisher
                         Version     = [string]$_.DisplayVersion
+                        RegKey      = [string]$_.PSPath
                         UninstallCmd = if ($_.QuietUninstallString) { [string]$_.QuietUninstallString } else { [string]$_.UninstallString }
                     })
                 }
@@ -2855,7 +2865,14 @@ function Invoke-SafeUninstall {
         Write-Log -Message ("[UNINSTALL] {0}: {1}" -f $Program.Name,$Program.UninstallCmd) -Level "INFO"
         $r = Invoke-ConsoleCommand $Program.UninstallCmd ("[UNINSTALL] {0}" -f $Program.Name) 600 -BusyText ("Desinstalando {0}... (se abrir uma janela propria, siga as instrucoes nela)" -f $Program.Name)
         Write-Log -Message ("[UNINSTALL] {0} finalizado. ExitCode {1}" -f $Program.Name,$r.ExitCode) -Level "SUCCESS"
-        Show-Info ("Desinstalacao de '{0}' finalizada. Se o desinstalador abriu uma janela propria, siga as instrucoes nela." -f $Program.Name)
+        # Cancelado, com falha ou ainda rodando em outra janela: o programa continua
+        # registrado, e o que a busca achasse seriam arquivos em uso, nao residuos.
+        if (Test-ProgramStillInstalled -Program $Program) {
+            Write-Log -Message ("[UNINSTALL] {0} continua instalado. Busca de residuos nao executada." -f $Program.Name) -Level "WARN"
+            Show-Warning ("'{0}' ainda aparece como instalado, entao a busca de residuos nao foi feita.`n`nSe o desinstalador abriu uma janela propria, conclua por ela." -f $Program.Name)
+            return $true
+        }
+        Show-Info ("Desinstalacao de '{0}' finalizada." -f $Program.Name)
 
         $residuos = @(Find-UninstallLeftovers -Program $Program)
         if ($residuos.Count -gt 0) { Show-LeftoverDialog -ProgramName $Program.Name -Leftovers $residuos }
@@ -2864,54 +2881,112 @@ function Invoke-SafeUninstall {
     } finally { Close-BusyOverlay -Overlay $ov }
 }
 
-# ---- LIMPEZA DE RESIDUOS (estilo Revo Uninstaller) ----
-# Depois que o desinstalador oficial do programa roda, sobra costumeiramente
-# pasta em Program Files/AppData e chave de registro em HKCU/HKLM Software -
-# essa varredura procura por essas sobras usando o nome do programa como
-# termo de busca (mesma limitacao de qualquer scanner desse tipo, incluindo
-# o Revo de verdade: pode dar falso positivo, por isso SEMPRE mostra uma
-# lista pra revisao com tudo pre-marcado, nunca apaga sozinho).
+# ---- LIMPEZA DE RESIDUOS ----
+# Depois do desinstalador oficial costumam sobrar pastas em Program Files/AppData
+# e chaves em HKCU/HKLM Software. A busca prefere deixar residuo para tras a
+# oferecer algo em uso:
+#   - compara o nome INTEIRO do programa, nunca palavras soltas ("Microsoft
+#     Teams" nao pode trazer HKLM:\SOFTWARE\Microsoft);
+#   - dentro da pasta do fabricante (Google\Chrome) olha so o produto;
+#   - ignora nomes do Windows e tudo que outro programa instalado ainda usa;
+#   - nada vem marcado: o tecnico escolhe o que apagar.
+$global:LeftoverProtectedNames = @(
+    "microsoft","windows","windowsnt","windowsapps","windowsdefender","windowspowershell","commonfiles","internetexplorer",
+    "classes","clients","policies","registeredapplications","odbc","wow6432node","openssh","dotnet",
+    "packages","packagecache","programs","temp","applicationdata","desktop","documents","startmenu","templates",
+    "programfiles","programdata","users","system32","drivers","software"
+)
+
+function ConvertTo-LeftoverKey {
+    param([string]$Text)
+    return (($Text -replace '[^\p{L}\p{Nd}+#]','').ToLowerInvariant())
+}
+
+# Nome completo e nome sem o fabricante, sem versao nem arquitetura.
+function Get-LeftoverTerms {
+    param([Parameter(Mandatory=$true)]$Program)
+    $nome = ([string]$Program.Name) -replace '\([^)]*\)',' '
+    $nome = $nome -replace '(?i)\b(x64|x86|amd64|arm64|64-bit|32-bit)\b',' '
+    $nome = ($nome -replace '(?i)\bv?\d+(\.\d+)+\b',' ').Trim(" -_".ToCharArray())
+    $fabricante = @(([string]$Program.Publisher) -split '[\s,]+' | Where-Object { $_ })
+    $primeira = if ($fabricante.Count -gt 0) { $fabricante[0] } else { "" }
+    $produto = ""
+    if ($primeira.Length -ge 2 -and $nome -match ('(?i)^' + [regex]::Escape($primeira) + '\s+(.+)$')) { $produto = $matches[1] }
+    return [PSCustomObject]@{
+        Nome        = ConvertTo-LeftoverKey $nome
+        Produto     = ConvertTo-LeftoverKey $produto
+        Fabricantes = @(@((ConvertTo-LeftoverKey ([string]$Program.Publisher)),(ConvertTo-LeftoverKey $primeira)) | Where-Object { $_.Length -ge 2 } | Select-Object -Unique)
+    }
+}
+
+function Test-LeftoverProtected {
+    param([string]$Name)
+    $chave = ConvertTo-LeftoverKey $Name
+    return ($chave.Length -lt 3 -or $global:LeftoverProtectedNames -contains $chave)
+}
+
+function Test-ProgramStillInstalled {
+    param([Parameter(Mandatory=$true)]$Program)
+    if ($Program.RegKey -and (Test-Path -LiteralPath $Program.RegKey)) { return $true }
+    return (@(Get-InstalledProgramsList | Where-Object { $_.Name -eq $Program.Name }).Count -gt 0)
+}
+
+# Pastas de instalacao de tudo que segue instalado, inclusive componentes ocultos.
+function Get-InstalledLocations {
+    foreach ($raiz in @("HKLM:\SOFTWARE","HKLM:\SOFTWARE\WOW6432Node","HKCU:\SOFTWARE")) {
+        foreach ($chave in @(Get-ChildItem -Path ($raiz + "\Microsoft\Windows\CurrentVersion\Uninstall") -ErrorAction SilentlyContinue)) {
+            $local = ([string]$chave.GetValue("InstallLocation")).Trim().Trim([char]34).TrimEnd('\')
+            if ($local) { $local }
+        }
+    }
+}
+
 function Find-UninstallLeftovers {
     param([Parameter(Mandatory=$true)]$Program)
-    $termoBusca = ([string]$Program.Name) -replace '[^a-zA-Z0-9 ]',''
-    $palavras = @($termoBusca -split '\s+' | Where-Object { $_.Length -ge 3 })
-    if ($palavras.Count -eq 0) { return @() }
+    $termos = Get-LeftoverTerms -Program $Program
+    $emUso = @(Get-InstalledProgramsList | ForEach-Object { $t = Get-LeftoverTerms -Program $_; $t.Nome; $t.Produto } | Where-Object { $_ })
+    $locais = @(Get-InstalledLocations)
+
+    $nomes    = @(@($termos.Nome) | Where-Object { -not (Test-LeftoverProtected $_) -and $emUso -notcontains $_ })
+    $produtos = @(@($termos.Nome,$termos.Produto) | Where-Object { -not (Test-LeftoverProtected $_) -and $emUso -notcontains $_ } | Select-Object -Unique)
+    # A pasta da Microsoft e compartilhada com o proprio Windows: nunca entra nela.
+    $fabricantes = @($termos.Fabricantes | Where-Object { -not (Test-LeftoverProtected $_) })
+    if ($nomes.Count -eq 0 -and $produtos.Count -eq 0) { return @() }
 
     $achados = New-Object System.Collections.ArrayList
-
-    $pastasBase = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:LOCALAPPDATA, $env:APPDATA) |
-        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-    foreach ($base in $pastasBase) {
-        Get-ChildItem -Path $base -Directory -Force -ErrorAction SilentlyContinue | ForEach-Object {
-            foreach ($p in $palavras) {
-                if ($_.Name -match [regex]::Escape($p)) {
-                    [void]$achados.Add([PSCustomObject]@{ Tipo="Pasta"; Caminho=$_.FullName })
-                    break
-                }
+    $bases = @(
+        @($env:ProgramFiles,${env:ProgramFiles(x86)},$env:ProgramData,$env:LOCALAPPDATA,$env:APPDATA) |
+            Where-Object { $_ } | Select-Object -Unique | ForEach-Object { @{ Tipo="Pasta"; Caminho=$_ } }
+        @("HKCU:\SOFTWARE","HKLM:\SOFTWARE","HKLM:\SOFTWARE\WOW6432Node") | ForEach-Object { @{ Tipo="Registro"; Caminho=$_ } }
+    )
+    foreach ($base in $bases) {
+        foreach ($item in @(Get-ChildItem -LiteralPath $base.Caminho -Force -ErrorAction SilentlyContinue)) {
+            $chave = ConvertTo-LeftoverKey $item.PSChildName
+            $candidatos = @()
+            if ($nomes -contains $chave) { $candidatos = @($item) }
+            elseif ($fabricantes -contains $chave) {
+                if ($base.Tipo -eq "Pasta" -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) { continue }
+                $candidatos = @(Get-ChildItem -LiteralPath $item.PSPath -Force -ErrorAction SilentlyContinue | Where-Object { $produtos -contains (ConvertTo-LeftoverKey $_.PSChildName) })
+            }
+            foreach ($c in $candidatos) {
+                if ($base.Tipo -eq "Registro") { [void]$achados.Add([PSCustomObject]@{ Tipo="Registro"; Caminho=[string]$c.PSPath }); continue }
+                # Atalho de pasta (junction) aponta para outro lugar: nao mexe.
+                if (-not $c.PSIsContainer -or ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+                $prefixo = $c.FullName.TrimEnd('\') + "\"
+                if (@($locais | Where-Object { ($_ + "\").StartsWith($prefixo,[StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) { continue }
+                [void]$achados.Add([PSCustomObject]@{ Tipo="Pasta"; Caminho=$c.FullName })
             }
         }
     }
-
-    $chavesBase = @("HKCU:\SOFTWARE","HKLM:\SOFTWARE","HKLM:\SOFTWARE\WOW6432Node")
-    foreach ($base in $chavesBase) {
-        if (-not (Test-Path $base)) { continue }
-        Get-ChildItem -Path $base -ErrorAction SilentlyContinue | ForEach-Object {
-            foreach ($p in $palavras) {
-                if ($_.PSChildName -match [regex]::Escape($p)) {
-                    [void]$achados.Add([PSCustomObject]@{ Tipo="Registro"; Caminho=$_.PSPath })
-                    break
-                }
-            }
-        }
-    }
-
     return @($achados | Sort-Object Tipo,Caminho -Unique)
 }
 
 function Remove-UninstallLeftover {
     param([Parameter(Mandatory=$true)]$Item)
     try {
-        if (Test-Path $Item.Caminho) { Remove-Item -Path $Item.Caminho -Recurse -Force -ErrorAction Stop }
+        # Ultima trava, caso a busca mude no futuro.
+        if (Test-LeftoverProtected (Split-Path -Path $Item.Caminho -Leaf)) { throw "Item protegido do Windows." }
+        if (Test-Path -LiteralPath $Item.Caminho) { Remove-Item -LiteralPath $Item.Caminho -Recurse -Force -ErrorAction Stop }
         return $true
     } catch {
         Write-Log -Message ("[UNINSTALL] Falha ao remover residuo {0}: {1}" -f $Item.Caminho,$_.Exception.Message) -Level "ERROR"
@@ -2933,7 +3008,7 @@ $script:LeftoverDialogXaml = @'
             <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
         <TextBlock Grid.Row="0" x:Name="TxtLeftoverTitle" Text="Residuos encontrados" FontSize="18" FontWeight="Bold" Foreground="{DynamicResource BrushText}" Margin="0,0,0,4"/>
-        <TextBlock Grid.Row="1" Text="Pastas e chaves de registro que sobraram apos a desinstalacao (podem incluir falsos positivos - revise antes de remover)." Foreground="{DynamicResource BrushTextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,12"/>
+        <TextBlock Grid.Row="1" Text="Pastas e chaves de registro com o nome do programa. Nada vem marcado: confira e marque so o que quer apagar. Podem conter configuracoes e dados do usuario." Foreground="{DynamicResource BrushTextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,12"/>
         <Border Grid.Row="2" Background="{DynamicResource BrushSurfaceAlt}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8">
             <ScrollViewer Padding="12">
                 <StackPanel x:Name="SpLeftovers"/>
@@ -2962,7 +3037,7 @@ function Show-LeftoverDialog {
     foreach ($item in $Leftovers) {
         $cb = New-Object System.Windows.Controls.CheckBox
         $cb.Content = ("[{0}] {1}" -f $item.Tipo,$item.Caminho)
-        $cb.IsChecked = $true
+        $cb.IsChecked = $false
         $cb.Tag = $item
         $cb.Margin = "0,0,0,8"
         [void]$spLeftovers.Children.Add($cb)
@@ -3606,7 +3681,7 @@ function Start-SdioProcess {
         $proc = Start-Process -FilePath $ExePath -WorkingDirectory (Split-Path $ExePath -Parent) -PassThru
         Write-Log -Message ("[DRIVERS] SDIO aberto (PID {0}): {1}" -f $proc.Id,$ExePath)
         Set-Status "Snappy Driver Installer aberto."
-        Show-Info "O Snappy Driver Installer foi aberto numa janela separada.`n`nNa primeira execucao a janela dele pode levar cerca de 1 minuto pra aparecer - ele indexa os drivers antes de desenhar a interface. Aguarde, nao esta travado.`n`nA Service Desk Tool continua disponivel enquanto isso."
+        Show-Info "O Snappy Driver Installer foi aberto numa janela separada.`n`nNa primeira execucao a janela dele pode levar cerca de 1 minuto pra aparecer - ele indexa os drivers antes de desenhar a interface. Aguarde, nao esta travado.`n`nO OpenSDKit continua disponivel enquanto isso."
         return $true
     } catch {
         Write-Log -Message ("[DRIVERS] Falha ao abrir o SDIO: {0}" -f $_.Exception.Message) -Level "ERROR"
@@ -3913,6 +3988,44 @@ function Open-ManufacturerDriverPage {
     } catch { Show-Warning "Nao foi possivel identificar o fabricante/service tag da maquina." }
 }
 
+# ---- EVENTOS ----
+# Erros (2) e criticos (1) dos logs System e Application, do mais novo para o
+# mais antigo. O nivel vem do numero, porque o texto muda com o idioma do Windows.
+function Get-RecentErrorEvents {
+    param([int]$Hours=24,[int]$MaxPerLog=200)
+    $itens = New-Object System.Collections.ArrayList
+    $falhas = @()
+    foreach ($log in @(@{ Nome="System"; Rotulo="Sistema" },@{ Nome="Application"; Rotulo="Aplicativo" })) {
+        try {
+            $eventos = @(Get-WinEvent -FilterHashtable @{ LogName=$log.Nome; Level=1,2; StartTime=(Get-Date).AddHours(-$Hours) } -MaxEvents $MaxPerLog -ErrorAction Stop)
+        } catch {
+            # "Nenhum evento" chega como erro, mas e resultado normal.
+            if ($_.FullyQualifiedErrorId -notlike "NoMatchingEventsFound*") {
+                $falhas += $log.Rotulo
+                Write-Log -Message ("[EVENTOS] Falha ao ler o log {0}: {1}" -f $log.Nome,$_.Exception.Message) -Level "WARN"
+            }
+            continue
+        }
+        foreach ($ev in $eventos) {
+            $msg = ([string]$ev.Message).Trim()
+            if (-not $msg) { $msg = (@($ev.Properties | ForEach-Object { [string]$_.Value }) -join " | ").Trim() }
+            if (-not $msg) { $msg = "(sem mensagem)" }
+            [void]$itens.Add([PSCustomObject]@{
+                Momento=$ev.TimeCreated; Data=$ev.TimeCreated.ToString("dd/MM/yyyy HH:mm:ss")
+                Nivel=$(if ($ev.Level -eq 1) { "Critico" } else { "Erro" })
+                Log=$log.Rotulo; Origem=[string]$ev.ProviderName; Id=[int]$ev.Id
+                Resumo=($msg -split "`r?`n")[0]; Mensagem=$msg
+            })
+        }
+    }
+    return [PSCustomObject]@{ Eventos=@($itens | Sort-Object Momento -Descending); Falhas=$falhas; Limite=$MaxPerLog }
+}
+
+function Format-EventText {
+    param($Evento)
+    return ("{0} | {1} | {2} | {3} | ID {4}`r`n`r`n{5}" -f $Evento.Data,$Evento.Nivel,$Evento.Log,$Evento.Origem,$Evento.Id,$Evento.Mensagem)
+}
+
 $script:XamlPanelsD = @'
                 <!-- Diagnostico -->
                 <Grid x:Name="PanelDiagnostico" Visibility="Collapsed">
@@ -3990,7 +4103,36 @@ $script:XamlPanelsD = @'
 
                         <!-- EVENTOS -->
                         <Grid x:Name="SubDiagEventos" Visibility="Collapsed">
-                            <TextBlock Text="Ainda sem conteudo definido para esta aba - aguardando referencia visual (print) pra portar certo." Foreground="{DynamicResource BrushTextMuted}" FontSize="13" TextWrapping="Wrap" VerticalAlignment="Top" HorizontalAlignment="Left"/>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*"/>
+                                <RowDefinition Height="120"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" x:Name="TxtDiagEventosResumo" Text="Mostra os erros e eventos criticos do Windows (logs Sistema e Aplicativo). Escolha um periodo e clique em um evento para ler a mensagem completa." Foreground="{DynamicResource BrushTextMuted}" FontSize="11.5" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                            <Border Grid.Row="1" Background="{DynamicResource BrushSurfaceAlt}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Margin="0,0,0,10">
+                                <DataGrid x:Name="DgDiagEventos" AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" Background="Transparent" Foreground="{DynamicResource BrushText}" BorderThickness="0"
+                                          HeadersVisibility="Column" RowBackground="{DynamicResource BrushSurfaceAlt}" AlternatingRowBackground="{DynamicResource BrushSurface}"
+                                          GridLinesVisibility="None" RowHeight="30">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="DATA" Binding="{Binding Data}" SortMemberPath="Momento" Width="130"/>
+                                        <DataGridTextColumn Header="NIVEL" Binding="{Binding Nivel}" Width="70"/>
+                                        <DataGridTextColumn Header="LOG" Binding="{Binding Log}" Width="85"/>
+                                        <DataGridTextColumn Header="ORIGEM" Binding="{Binding Origem}" Width="1.3*"/>
+                                        <DataGridTextColumn Header="ID" Binding="{Binding Id}" Width="60"/>
+                                        <DataGridTextColumn Header="MENSAGEM" Binding="{Binding Resumo}" Width="2.4*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </Border>
+                            <Border Grid.Row="2" Background="{DynamicResource BrushSurfaceAlt}" BorderBrush="{DynamicResource BrushBorder}" BorderThickness="1" CornerRadius="8" Margin="0,0,0,12">
+                                <TextBox x:Name="TxtDiagEvento" Background="Transparent" Foreground="{DynamicResource BrushText}" FontSize="12" Padding="10" BorderThickness="0" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+                            </Border>
+                            <UniformGrid Grid.Row="3" Columns="4">
+                                <Button x:Name="BtnDiagEventos24h" Content="Ultimas 24 horas" Height="38" Margin="0,0,6,0" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}"/>
+                                <Button x:Name="BtnDiagEventos7d" Content="Ultimos 7 dias" Height="38" Margin="0,0,6,0" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}"/>
+                                <Button x:Name="BtnDiagCopiarEvento" Content="Copiar Evento" Height="38" Margin="0,0,6,0" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
+                                <Button x:Name="BtnDiagVisualizador" Content="Abrir Visualizador de Eventos" Height="38" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
+                            </UniformGrid>
                         </Grid>
                     </Grid>
                 </Grid>
@@ -4594,6 +4736,7 @@ function Show-MainWindow {
         if (-not $global:IsAdmin) { Show-Warning "Instalacao requer Administrador. Reabra a ferramenta como Admin."; return }
         $selecionados = @($global:AppCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
         if ($selecionados.Count -eq 0) { Show-Warning "Selecione ao menos um aplicativo."; return }
+        if (Request-PackageManagers -Apps $selecionados) { & $RefreshPkgMgrStatus }
         $ov = Show-BusyOverlay -Text "Instalando aplicativos..."
         $txtOv = if ($ov -ne $null) { $ov.FindName("TxtLoadingStatus") } else { $null }
         try {
@@ -4618,6 +4761,12 @@ function Show-MainWindow {
     $window.FindName("BtnBuscarOnline").Add_Click({
         $q = $txtBuscaOnline.Text.Trim()
         if ([string]::IsNullOrWhiteSpace($q)) { Show-Warning "Digite um termo de busca."; return }
+        Update-Prerequisites
+        if (-not $global:HasWinget -and -not $global:HasChoco) {
+            Install-WingetPackageManager
+            & $RefreshPkgMgrStatus
+            if (-not $global:HasWinget) { Show-Warning "A busca precisa do Winget ou do Chocolatey."; return }
+        }
         Set-Status ("Buscando '{0}'..." -f $q)
         $rows = Search-SoftwarePackages -Query $q
         $spBuscaResultados.Children.Clear()
@@ -4766,6 +4915,28 @@ function Show-MainWindow {
     $window.FindName("BtnDiagWuDrivers").Add_Click({ Open-WindowsUpdateDriverScan }.GetNewClosure())
     $window.FindName("BtnDiagSiteFabricante").Add_Click({ Open-ManufacturerDriverPage }.GetNewClosure())
 
+    $dgEventos        = $window.FindName("DgDiagEventos")
+    $txtEvento        = $window.FindName("TxtDiagEvento")
+    $txtEventosResumo = $window.FindName("TxtDiagEventosResumo")
+    $LoadEvents = {
+        param([int]$Hours,[string]$Periodo)
+        $ov = Show-BusyOverlay -Text "Lendo eventos do Windows..."
+        try { $r = Get-RecentErrorEvents -Hours $Hours } finally { Close-BusyOverlay -Overlay $ov }
+        $txtEvento.Text = ""
+        $dgEventos.ItemsSource = @($r.Eventos)
+        $texto = if (@($r.Eventos).Count -eq 0) { "Nenhum erro encontrado ({0})." -f $Periodo } else { "{0} evento(s) de erro ({1}), ate {2} por log. Clique em um para ler a mensagem completa." -f @($r.Eventos).Count,$Periodo,$r.Limite }
+        if (@($r.Falhas).Count -gt 0) { $texto += " Nao foi possivel ler: {0}." -f ($r.Falhas -join ", ") }
+        $txtEventosResumo.Text = $texto
+    }.GetNewClosure()
+    $dgEventos.Add_SelectionChanged({ if ($null -ne $dgEventos.SelectedItem) { $txtEvento.Text = Format-EventText $dgEventos.SelectedItem } }.GetNewClosure())
+    $window.FindName("BtnDiagEventos24h").Add_Click({ & $LoadEvents -Hours 24 -Periodo "ultimas 24 horas" }.GetNewClosure())
+    $window.FindName("BtnDiagEventos7d").Add_Click({ & $LoadEvents -Hours 168 -Periodo "ultimos 7 dias" }.GetNewClosure())
+    $window.FindName("BtnDiagCopiarEvento").Add_Click({
+        if ([string]::IsNullOrWhiteSpace($txtEvento.Text)) { Show-Warning "Clique em um evento da lista primeiro."; return }
+        try { Set-Clipboard -Value $txtEvento.Text; Set-Status "Evento copiado." "SUCCESS" } catch { Show-Warning "Nao foi possivel copiar." }
+    }.GetNewClosure())
+    $window.FindName("BtnDiagVisualizador").Add_Click({ try { Start-Process "eventvwr.msc" } catch { Show-Warning "Nao foi possivel abrir o Visualizador de Eventos." } }.GetNewClosure())
+
     # ---- Ferramentas ----
     $chkLimpTemp      = $window.FindName("ChkLimpTemp")
     $chkLimpTempTodos = $window.FindName("ChkLimpTempTodos")
@@ -4860,8 +5031,7 @@ function Show-MainWindow {
     $window.Add_ContentRendered({
         Update-Prerequisites
         & $RefreshPkgMgrStatus
-        Initialize-PackageManagersAutoFix
-        & $RefreshPkgMgrStatus
+        Write-PackageManagersStatus
         if ($global:IsAdmin) {
             $borderAdminBadge.Background = Get-ThemeBrush "BrushSuccess"
             $txtAdminBadge.Text = "Administrador"
