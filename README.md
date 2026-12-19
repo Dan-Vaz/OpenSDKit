@@ -14,6 +14,19 @@ Gratuito, de código aberto e sem instalar nada na máquina.
 [![Licença MIT](https://img.shields.io/badge/licen%C3%A7a-MIT-22C55E)](LICENSE)
 ![Em desenvolvimento](https://img.shields.io/badge/status-em%20desenvolvimento-F59E0B)
 
+### Um comando, em qualquer computador com Windows 10 ou 11
+
+</div>
+
+```powershell
+irm https://tinyurl.com/opensdkit | iex
+```
+
+<div align="center">
+
+Abra o **PowerShell**, cole a linha acima e aperte **Enter**.<br>
+Só precisa de internet, e você abre sempre a versão mais recente.
+
 <img src="docs/img/inicio.png" width="850" alt="Tela inicial do OpenSDKit">
 
 </div>
@@ -24,26 +37,26 @@ Quem trabalha com suporte repete as mesmas tarefas todos os dias: preparar um co
 
 O OpenSDKit nasceu dessa rotina. O nome vem de *Open Service Desk Kit*: um kit aberto para o Service Desk. Ele reúne essas tarefas em uma ferramenta simples, pensada para o ritmo do atendimento: abrir, resolver e seguir para o próximo chamado.
 
-## Comece em um minuto
+## Três jeitos de abrir
 
-Abra o PowerShell e cole:
+| | Quando usar |
+|---|---|
+| **Comando no PowerShell** | Em qualquer computador, sem baixar nada antes |
+| **[OpenSDKit.exe](https://github.com/Dan-Vaz/OpenSDKit/raw/main/OpenSDKit.exe)** | Atalho com ícone, para deixar na área de trabalho ou no pendrive |
+| **[OpenSDKit.bat](OpenSDKit.bat)** | O mesmo atalho em texto simples, para quem prefere ler antes de abrir |
 
-```powershell
-irm https://tinyurl.com/opensdkit | iex
-```
+Os três abrem a versão mais recente e precisam de internet.
 
-O link curto aponta para o arquivo [OpenSDKit.ps1](https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1) deste repositório. Se a sua rede bloquear encurtadores, use o endereço completo no lugar dele.
-
-Se preferir dar dois cliques, baixe o [OpenSDKit.bat](OpenSDKit.bat). Nos dois casos, você abre sempre a versão mais recente.
-
-O Windows vai pedir permissão de administrador. Você pode recusar: a ferramenta abre do mesmo jeito, só com as ações administrativas bloqueadas.
+- **Permissão de administrador:** o Windows vai pedir. Você pode recusar: a ferramenta abre do mesmo jeito, só com as ações administrativas bloqueadas.
+- **Aviso no .exe:** ele não tem assinatura digital, então o Windows ou o antivírus pode alertar. O código dele está em [atalho/OpenSDKit.cs](atalho/OpenSDKit.cs). Se a sua empresa bloquear, use o comando.
+- **Rede que bloqueia links curtos:** use o endereço completo no comando: `irm https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1 | iex`
 
 ## O que ele faz
 
 | | |
 |---|---|
 | **Checklist** | Roteiro de preparação e entrega do computador, que cada empresa pode editar do seu jeito |
-| **Instalar aplicativos** | Lista padrão com os programas mais comuns, além de busca no winget e no Chocolatey |
+| **Instalar aplicativos** | Lista editável com os programas mais comuns, instalados pelo winget e pelo Chocolatey na versão mais nova disponível. Se o programa já existe, ele é atualizado |
 | **Pacote Extra** | Espaço para cadastrar os instaladores da sua empresa e instalar vários de uma vez |
 | **Drivers** | Busca de drivers com o Snappy Driver Installer Origin |
 | **Rede** | DNS, IP, Winsock, ping, Wi-Fi, conexões e unidades mapeadas |
@@ -60,9 +73,10 @@ O Windows vai pedir permissão de administrador. Você pode recusar: a ferrament
 ## Do jeito da sua empresa
 
 - **Checklist:** clique em **Editar Checklist** e escreva as etapas da sua empresa, uma por linha. Com **Exportar** e **Importar**, toda a equipe usa o mesmo roteiro.
+- **Lista de programas:** na aba **Instalar Aplicativos**, busque um programa e clique em **Adicionar a Lista Padrao**. Para tirar, marque e clique em **Remover**. Também dá para exportar e importar a lista.
 - **Pacote Extra:** na aba **Instalar Aplicativos**, use **Adicionar** para cadastrar seus próprios instaladores `.exe` ou `.msi`.
 
-As configurações ficam só na máquina, em `C:\ProgramData\OpenSDKit`.
+O que você personaliza fica só naquele computador, em `C:\ProgramData\OpenSDKit`, e nunca é enviado para o GitHub. As atualizações da ferramenta mantêm o seu checklist e a sua lista. Para usar os mesmos em outra máquina, exporte e importe.
 
 ## Antes de usar
 
@@ -72,7 +86,7 @@ As configurações ficam só na máquina, em `C:\ProgramData\OpenSDKit`.
 
 ## Em desenvolvimento
 
-O OpenSDKit está na versão 0.2 e vai mudar bastante. Encontrou um problema ou tem uma ideia que ajudaria no seu dia a dia? [Abra uma issue](https://github.com/Dan-Vaz/OpenSDKit/issues). Sugestões de quem está no atendimento são as mais valiosas.
+O OpenSDKit está na versão 0.3 e vai mudar bastante. Encontrou um problema ou tem uma ideia que ajudaria no seu dia a dia? [Abra uma issue](https://github.com/Dan-Vaz/OpenSDKit/issues). Sugestões de quem está no atendimento são as mais valiosas.
 
 ## Quem fez
 

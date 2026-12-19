@@ -56,12 +56,12 @@ if ($PSCommandPath -and (Split-Path -Path $PSCommandPath -Leaf) -match '^opensdk
 # CONFIGURACAO GLOBAL
 # ==============================================================================
 $global:AppName       = "OpenSDKit"
-$global:AppVersion    = "0.2.0"
+$global:AppVersion    = "0.3.0"
 # Fonte oficial: o arquivo da branch main. E usada para checar atualizacao e
 # para reabrir a ferramenta como Administrador quando ela e aberta pelo comando.
 $global:CanonicalSourceUrl = "https://raw.githubusercontent.com/Dan-Vaz/OpenSDKit/main/OpenSDKit.ps1"
 $global:FallbackSourceUrl = $global:CanonicalSourceUrl
-$global:SchemaVersion = 1
+$global:SchemaVersion = 2
 $global:ExtraSchemaVersion = 1
 # Falhas de escrita nos JSONs de configuracao, coletadas durante o startup e
 # mostradas de uma vez so antes da janela abrir (Show-ConfigPermissionWarning).
@@ -118,6 +118,7 @@ $global:HasInternet   = $false
 $global:WingetPath    = $null
 $global:ChocoPath     = $null
 $global:AppsList        = New-Object System.Collections.ArrayList
+$global:AppsListCustom  = $false
 $global:ExtraAppsList   = New-Object System.Collections.ArrayList
 
 $global:StatusLabel     = $null
@@ -238,7 +239,9 @@ function Start-SelfRelaunch {
     # -ArgumentList NAO cota sozinho um elemento com espaco, e o perfil do
     # usuario (portanto %TEMP%) pode ter espaco no nome.
     $q = [char]34
-    $psArgs = @("-NoProfile","-STA","-File",($q+$tempFile+$q))
+    # RemoteSigned vale so para este processo: no Windows de fabrica a politica e
+    # Restricted e bloquearia o arquivo, fechando a ferramenta apos o UAC.
+    $psArgs = @("-NoProfile","-STA","-ExecutionPolicy","RemoteSigned","-File",($q+$tempFile+$q))
     if ($Elevated) { Start-Process -FilePath "powershell.exe" -ArgumentList $psArgs -Verb RunAs | Out-Null }
     else { Start-Process -FilePath "powershell.exe" -ArgumentList $psArgs | Out-Null }
     return $true
@@ -475,12 +478,19 @@ function Set-WindowForeground {
     $swFG.Stop()
 }
 
+# Devolve o texto que o processo escreveu. A copia roda em segundo plano, fora
+# dos eventos do PowerShell: com a janela aberta eles atrasavam e a saida chegava
+# vazia. O limite evita travar se um processo filho segurar a saida aberta.
+function Get-ProcessOutputText {
+    param($Copy,$Buffer,$Encoding)
+    try { [void]$Copy.Wait(5000) } catch {}
+    try { return $Encoding.GetString($Buffer.ToArray()) } catch { return "" }
+}
 function Invoke-ManagedProcess {
     param([Parameter(Mandatory=$true)][string]$FilePath,[string[]]$Arguments=@(),[string]$Description="Processo",[int]$TimeoutSeconds=0,[string]$BusyText="")
     $argLine = ConvertTo-ProcessArgumentString -Arguments $Arguments
     Write-Log -Message ("{0}: {1} {2}" -f $Description,$FilePath,$argLine)
     $proc = $null
-    $sub  = $null
     try {
         $quote=[char]34
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -498,38 +508,29 @@ function Invoke-ManagedProcess {
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
 
-        # Leitura ASSINCRONA (BeginOutputReadLine + evento), nao mais
-        # ReadToEnd() sincrono - isso e o que permite esperar o processo via
-        # Wait-ProcessResponsive (ShowDialog + DispatcherTimer) sem travar a
-        # UI. -MessageData passa o StringBuilder pro handler do evento de
-        # forma confiavel (testado: capturei corretamente saida incremental
-        # de um processo real dentro do wait responsivo antes de aplicar
-        # aqui). CreateNoWindow=true ja evita qualquer risco de deadlock por
-        # buffer cheio, mas a leitura assincrona e mais correta de qualquer
-        # forma.
-        $sb = New-Object System.Text.StringBuilder
-        $onData = { if ($EventArgs.Data -ne $null) { [void]$Event.MessageData.AppendLine($EventArgs.Data) } }
+        # Leitura em segundo plano: a janela continua respondendo enquanto o
+        # processo roda (Wait-ProcessResponsive) e o buffer nunca enche.
         [void]$proc.Start()
-        $sub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $onData -MessageData $sb
-        $proc.BeginOutputReadLine()
+        $mem = New-Object System.IO.MemoryStream
+        $enc = $proc.StandardOutput.CurrentEncoding
+        $copia = $proc.StandardOutput.BaseStream.CopyToAsync($mem)
 
         $busyTxt = if ($BusyText) { $BusyText } else { $Description }
         $timedOut = Wait-ProcessResponsive -Process $proc -TimeoutSeconds $TimeoutSeconds -BusyText $busyTxt
 
         if ($timedOut) {
             try{$proc.Kill()}catch{}
-            return [PSCustomObject]@{ExitCode=-999;Output=$sb.ToString();Error=("Timeout apos {0}s" -f $TimeoutSeconds)}
+            return [PSCustomObject]@{ExitCode=-999;Output=(Get-ProcessOutputText $copia $mem $enc);Error=("Timeout apos {0}s" -f $TimeoutSeconds)}
         }
 
         $exit   = try { $proc.ExitCode } catch { -1 }
-        $output = $sb.ToString()
+        $output = (Get-ProcessOutputText $copia $mem $enc)
         if ($output -and $output.Trim()) { Write-Log -Message $output.Trim() }
         return [PSCustomObject]@{ExitCode=$exit;Output=$output;Error=""}
     } catch {
         Write-Log -Message ("Falha em {0}: {1}" -f $Description,$_.Exception.Message) -Level "ERROR"
         return [PSCustomObject]@{ExitCode=-1;Output="";Error=$_.Exception.Message}
     } finally {
-        if ($sub -ne $null) { try { Unregister-Event -SourceIdentifier $sub.Name -ErrorAction SilentlyContinue; Remove-Job -Id $sub.Id -Force -ErrorAction SilentlyContinue } catch {} }
         if ($proc -ne $null) { try { $proc.Dispose() } catch {} }
     }
 }
@@ -662,7 +663,6 @@ function Invoke-ConsoleCommand {
     param([Parameter(Mandatory=$true)][string]$CommandLine,[string]$Description="Comando",[int]$TimeoutSeconds=45,[string]$BusyText="")
     Write-Log -Message ("{0}: {1}" -f $Description,$CommandLine)
     $proc = $null
-    $sub  = $null
     try {
         $quote=[char]34
         $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -680,28 +680,26 @@ function Invoke-ConsoleCommand {
         # (nao ReadToEnd sincrono) + Wait-ProcessResponsive, pra qualquer
         # comando via console (Rede, Diagnostico, Maximo Desempenho, etc.)
         # nao travar a janela principal.
-        $sb = New-Object System.Text.StringBuilder
-        $onData = { if ($EventArgs.Data -ne $null) { [void]$Event.MessageData.AppendLine($EventArgs.Data) } }
         [void]$proc.Start()
-        $sub = Register-ObjectEvent -InputObject $proc -EventName OutputDataReceived -Action $onData -MessageData $sb
-        $proc.BeginOutputReadLine()
+        $mem = New-Object System.IO.MemoryStream
+        $enc = $proc.StandardOutput.CurrentEncoding
+        $copia = $proc.StandardOutput.BaseStream.CopyToAsync($mem)
 
         $busyTxt = if ($BusyText) { $BusyText } else { $Description }
         $timedOut = Wait-ProcessResponsive -Process $proc -TimeoutSeconds $TimeoutSeconds -BusyText $busyTxt
 
         if ($timedOut) {
             try{$proc.Kill()}catch{}
-            return [PSCustomObject]@{ExitCode=-999;Output=$sb.ToString();Error=("Timeout apos {0}s" -f $TimeoutSeconds)}
+            return [PSCustomObject]@{ExitCode=-999;Output=(Get-ProcessOutputText $copia $mem $enc);Error=("Timeout apos {0}s" -f $TimeoutSeconds)}
         }
         $exit   = try{$proc.ExitCode}catch{-1}
-        $output = $sb.ToString()
+        $output = (Get-ProcessOutputText $copia $mem $enc)
         if ($output) { Write-Log -Message $output.Trim() }
         return [PSCustomObject]@{ExitCode=$exit;Output=$output;Error=""}
     } catch {
         Write-Log -Message ("Falha em {0}: {1}" -f $Description,$_.Exception.Message) -Level "ERROR"
         return [PSCustomObject]@{ExitCode=-1;Output="";Error=$_.Exception.Message}
     } finally {
-        if ($sub -ne $null) { try { Unregister-Event -SourceIdentifier $sub.Name -ErrorAction SilentlyContinue; Remove-Job -Id $sub.Id -Force -ErrorAction SilentlyContinue } catch {} }
         if ($proc -ne $null) { try { $proc.Dispose() } catch {} }
     }
 }
@@ -1105,50 +1103,35 @@ function Save-ChecklistState {
 # BANCO DE APLICATIVOS (Lista Padrao - Winget / Chocolatey)
 # ==============================================================================
 function Get-DefaultAppList {
-    # Start-Process -ArgumentList NAO coloca aspas em elementos com espaco
-    # (testado: um caminho com espaco vira varios argumentos soltos pro
-    # instalador, que ai ignora "--install" silenciosamente) - as aspas
-    # tem que vir escritas dentro do proprio elemento do array.
+    # Ponto de partida: os programas mais comuns em empresas. Cada equipe edita
+    # a propria lista pela interface.
+    # Ordem de instalacao: winget, depois Chocolatey, depois Url (quando houver).
+    # Os dois primeiros entregam sempre a versao mais nova. Scope "machine"
+    # instala para todos os usuarios - sem isso, um tecnico que eleva com outra
+    # conta instalaria o programa so no perfil dessa conta.
+    # Special = instalacao propria: Teams e Office para todos os usuarios, e
+    # AnyDesk direto do fabricante (no winget o hash costuma ficar atrasado).
     $q = [char]34
     $anyDeskDir = $q + (Join-Path ${env:ProgramFiles(x86)} "AnyDesk") + $q
     return @(
-        [PSCustomObject]@{Name="AnyDesk"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=600; Enabled=$true; Special="AnyDeskDirect"; Url=$global:AnyDeskDownloadUrl; IsMSI=$false; Ext=".exe"; SilentArgs=@("--install",$anyDeskDir,"--start-with-win","--silent")}
-        # O pacote "RustDesk.RustDesk" FOI REMOVIDO do repositorio do winget -
-        # nem "winget search rustdesk" acha mais nada. Por isso a instalacao
-        # falhava sempre. Passa a baixar direto do release oficial no GitHub.
-        # URL presa a versao: ao atualizar, pegar a nova em
-        # https://api.github.com/repos/rustdesk/rustdesk/releases/latest
-        [PSCustomObject]@{Name="RustDesk"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=900; Enabled=$true; Special="DirectDownload"; Url="https://github.com/rustdesk/rustdesk/releases/download/1.4.9/rustdesk-1.4.9-x86_64.exe"; IsMSI=$false; Ext=".exe"; SilentArgs=@("--silent-install")}
-        [PSCustomObject]@{Name="Microsoft Teams"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=1800; Enabled=$true; Special="TeamsBootstrapper"; Url=$global:TeamsBootstrapperUrl; IsMSI=$false; Ext=".exe"; SilentArgs=@("-p")}
-        # Mesmo arquivo que o winget baixaria (a URL saiu do proprio manifesto),
-        # so que sem depender dele. ATENCAO: o instalador MUI tem ~840 MB, dai
-        # o timeout de 1h - com os 900s antigos, uma rede lenta estourava o
-        # tempo no meio do download. URL presa a versao.
-        [PSCustomObject]@{Name="Adobe Acrobat Reader"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=3600; Enabled=$true; Special="DirectDownload"; Url="https://ardownload2.adobe.com/pub/adobe/acrobat/win/AcrobatDC/2600121789/AcroRdrDCx642600121789_MUI.exe"; IsMSI=$false; Ext=".exe"; SilentArgs=@("/sAll","/rs","/msi","/norestart","/quiet","EULA_ACCEPT=YES")}
-        [PSCustomObject]@{Name="Google Chrome"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=600; Enabled=$true; Special="DirectDownload"; Url="https://dl.google.com/edgedl/chrome/install/GoogleChromeStandaloneEnterprise64.msi"; IsMSI=$true; Ext=".msi"; SilentArgs=@("/qn","/norestart")}
-        # Download direto do MSI oficial, mesmo padrao do Chrome: nao depende
-        # de winget nem de choco, que sao a parte fragil da cadeia (o log ja
-        # mostrou "Winget presente mas nao respondeu" em maquina real).
-        # ATENCAO: a URL do 7-Zip e PRESA A VERSAO - diferente do Chrome, que
-        # tem link perene. Ao sair uma versao nova, atualizar o "2602" aqui
-        # (o site lista os arquivos em https://www.7-zip.org/download.html) e
-        # subir o SchemaVersion pra chegar nas maquinas.
-        # De proposito SEM checagem de "ja instalado": o MSI tem 2 MB, entao
-        # rodar de novo custa pouco e ainda conserta instalacao quebrada. A
-        # checagem do Chrome existe so pra nao rebaixar 100 MB toda vez.
-        [PSCustomObject]@{Name="7-Zip"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=600; Enabled=$true; Special="DirectDownload"; Url="https://www.7-zip.org/a/7z2602-x64.msi"; IsMSI=$true; Ext=".msi"; SilentArgs=@("/qn","/norestart")}
-        # Java 8 (JRE) direto do javadl da Oracle - mesma URL do manifesto do
-        # winget. ~72 MB, dai o timeout maior. A URL carrega um BundleId preso
-        # a versao: ao atualizar, pegar a nova com
-        # "winget show --id Oracle.JavaRuntimeEnvironment --exact".
-        [PSCustomObject]@{Name="Oracle Java Runtime Environment"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=1800; Enabled=$true; Special="DirectDownload"; Url="https://javadl.oracle.com/webapps/download/AutoDL?BundleId=253608_2fde65a2208f40a5b5f4c844b0dff092"; IsMSI=$false; Ext=".exe"; SilentArgs=@("/s")}
-        # Lightshot e o unico dos quatro com URL PERENE (sem numero de versao),
-        # entao nao precisa de manutencao. Instalador Inno -> /VERYSILENT.
-        # Este era o caso mais enganoso: instalava quando seleciondo sozinho e
-        # falhava junto com outros, o que parecia bug do lote. Era o winget
-        # mesmo - uma invocacao isolada passava, varias seguidas nao.
-        [PSCustomObject]@{Name="Lightshot"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=600; Enabled=$true; Special="DirectDownload"; Url="https://app.prntscr.com/build/setup-lightshot.exe"; IsMSI=$false; Ext=".exe"; SilentArgs=@("/VERYSILENT","/NORESTART")}
+        [PSCustomObject]@{Name="Google Chrome"; Winget="Google.Chrome"; Choco="googlechrome"; Scope="machine"; TimeoutSeconds=1200; Enabled=$true; Special=""; Url="https://dl.google.com/edgedl/chrome/install/GoogleChromeStandaloneEnterprise64.msi"; IsMSI=$true; Ext=".msi"; SilentArgs=@("/qn","/norestart")}
+        [PSCustomObject]@{Name="Mozilla Firefox"; Winget="Mozilla.Firefox"; Choco="firefox"; Scope="machine"; TimeoutSeconds=1200; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="7-Zip"; Winget="7zip.7zip"; Choco="7zip"; Scope="machine"; TimeoutSeconds=600; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="Adobe Acrobat Reader"; Winget="Adobe.Acrobat.Reader.64-bit"; Choco="adobereader"; Scope="machine"; TimeoutSeconds=3600; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="PDF24 Creator"; Winget="geeksoftwareGmbH.PDF24Creator"; Choco="pdf24"; Scope="machine"; TimeoutSeconds=1800; Enabled=$true; Special=""}
         [PSCustomObject]@{Name="Microsoft Office (365 Apps for enterprise, pt-br)"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=5400; Enabled=$true; Special="OfficeODT"}
+        [PSCustomObject]@{Name="LibreOffice"; Winget="TheDocumentFoundation.LibreOffice"; Choco="libreoffice-fresh"; Scope="machine"; TimeoutSeconds=3600; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="Microsoft Teams"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=1800; Enabled=$true; Special="TeamsBootstrapper"; Url=$global:TeamsBootstrapperUrl; IsMSI=$false; Ext=".exe"; SilentArgs=@("-p")}
+        [PSCustomObject]@{Name="Zoom"; Winget="Zoom.Zoom"; Choco="zoom"; Scope="machine"; TimeoutSeconds=1800; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="AnyDesk"; Winget=""; Choco=""; Scope=""; TimeoutSeconds=600; Enabled=$true; Special="AnyDeskDirect"; Url=$global:AnyDeskDownloadUrl; IsMSI=$false; Ext=".exe"; SilentArgs=@("--install",$anyDeskDir,"--start-with-win","--silent")}
+        # RustDesk nao existe mais no winget. A Url, presa a versao, so entra se o
+        # Chocolatey falhar.
+        [PSCustomObject]@{Name="RustDesk"; Winget=""; Choco="rustdesk"; Scope=""; TimeoutSeconds=900; Enabled=$true; Special=""; Url="https://github.com/rustdesk/rustdesk/releases/download/1.4.9/rustdesk-1.4.9-x86_64.exe"; IsMSI=$false; Ext=".exe"; SilentArgs=@("--silent-install")}
+        [PSCustomObject]@{Name="VLC Media Player"; Winget="VideoLAN.VLC"; Choco="vlc"; Scope="machine"; TimeoutSeconds=1200; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="Notepad++"; Winget="Notepad++.Notepad++"; Choco="notepadplusplus"; Scope="machine"; TimeoutSeconds=600; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="Lightshot"; Winget="Skillbrains.Lightshot"; Choco="lightshot"; Scope="machine"; TimeoutSeconds=600; Enabled=$true; Special=""; Url="https://app.prntscr.com/build/setup-lightshot.exe"; IsMSI=$false; Ext=".exe"; SilentArgs=@("/VERYSILENT","/NORESTART")}
+        [PSCustomObject]@{Name="Oracle Java Runtime Environment"; Winget="Oracle.JavaRuntimeEnvironment"; Choco="jre8"; Scope="machine"; TimeoutSeconds=1800; Enabled=$true; Special=""}
+        [PSCustomObject]@{Name="Visual C++ Redistributable (x64)"; Winget="Microsoft.VCRedist.2015+.x64"; Choco="vcredist140"; Scope="machine"; TimeoutSeconds=900; Enabled=$true; Special=""}
     )
 }
 
@@ -1161,10 +1144,12 @@ function Initialize-AppDatabase {
 
 function Import-AppDatabase {
     $global:AppsList.Clear()
+    $global:AppsListCustom = $false
     try {
         $json = Get-Content $global:ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($json.PSObject.Properties['Personalizada']) { $global:AppsListCustom = [bool]$json.Personalizada }
         if ($json.PSObject.Properties['Apps']) {
-            foreach ($item in @($json.Apps)) { [void]$global:AppsList.Add($item) }
+            foreach ($item in @($json.Apps)) { if ($null -ne $item) { [void]$global:AppsList.Add($item) } }
         } else {
             foreach ($item in @($json)) { [void]$global:AppsList.Add($item) }
         }
@@ -1176,14 +1161,58 @@ function Import-AppDatabase {
 
 function Export-AppDatabase {
     try {
-        [PSCustomObject]@{SchemaVersion=$global:SchemaVersion;Apps=@($global:AppsList)} |
-            ConvertTo-Json -Depth 5 | Out-File $global:ConfigFile -Encoding UTF8 -Force
+        [PSCustomObject]@{SchemaVersion=$global:SchemaVersion;Personalizada=[bool]$global:AppsListCustom;Apps=@($global:AppsList)} |
+            ConvertTo-Json -Depth 5 | Out-File $global:ConfigFile -Encoding UTF8 -Force -ErrorAction Stop
         Write-Log -Message "Banco de aplicativos salvo." -Level "SUCCESS"; return $true
-    } catch { Show-ErrorBox ("Falha ao salvar banco.`n`n{0}" -f $_.Exception.Message); return $false }
+    } catch { Show-ErrorBox ("Nao foi possivel salvar a lista. Reabra a ferramenta como Administrador e tente de novo.`n`n{0}" -f $_.Exception.Message); return $false }
+}
+
+# Troca a lista inteira e salva. Se nao der para gravar, volta a anterior, para
+# a tela nunca mostrar algo diferente do que esta salvo.
+function Set-AppListCustom {
+    param([object[]]$Apps)
+    $antes = @($global:AppsList); $flagAntes = $global:AppsListCustom
+    $global:AppsList.Clear(); foreach ($a in @($Apps)) { if ($null -ne $a) { [void]$global:AppsList.Add($a) } }
+    $global:AppsListCustom = $true
+    if (Export-AppDatabase) { return $true }
+    $global:AppsList.Clear(); foreach ($a in $antes) { [void]$global:AppsList.Add($a) }
+    $global:AppsListCustom = $flagAntes
+    return $false
+}
+
+# Inclui na lista itens vindos da busca do winget/Chocolatey. Devolve quantos
+# entraram (os repetidos sao ignorados) ou -1 se nao deu para salvar.
+function Add-AppsFromSearch {
+    param([object[]]$Rows)
+    $lista = @($global:AppsList); $novos = 0
+    foreach ($row in @($Rows)) {
+        $campo = if ($row.Source -eq "Winget") { "Winget" } else { "Choco" }
+        if (@($lista | Where-Object { [string]$_.$campo -eq [string]$row.Id }).Count -gt 0) { continue }
+        $lista += [PSCustomObject]@{
+            Name=[string]$row.Name
+            Winget=$(if ($campo -eq "Winget") { [string]$row.Id } else { "" })
+            Choco=$(if ($campo -eq "Choco") { [string]$row.Id } else { "" })
+            Scope="machine"; TimeoutSeconds=1800; Enabled=$true; Special=""
+        }
+        $novos++
+    }
+    if ($novos -eq 0) { return 0 }
+    if (Set-AppListCustom -Apps $lista) { return $novos } else { return -1 }
+}
+
+# Le uma lista exportada. Lanca erro quando o arquivo nao e uma lista valida.
+function Read-AppListFile {
+    param([string]$Path)
+    $json = [IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+    if (-not $json.PSObject.Properties['Apps']) { throw "O arquivo nao e uma lista exportada pelo OpenSDKit." }
+    $apps = @($json.Apps | Where-Object { $_ -and -not [string]::IsNullOrWhiteSpace([string]$_.Name) -and ([string]$_.Winget -or [string]$_.Choco -or [string]$_.Url -or [string]$_.Special) })
+    if ($apps.Count -eq 0) { throw "O arquivo nao tem nenhum programa valido." }
+    return $apps
 }
 
 function Reset-AppDatabaseToDefault {
     $global:AppsList.Clear()
+    $global:AppsListCustom = $false
     foreach ($app in Get-DefaultAppList) { [void]$global:AppsList.Add($app) }
     return Export-AppDatabase
 }
@@ -1239,6 +1268,8 @@ function Update-LegacyDefaultListIfNeeded {
     if (-not (Test-Path $global:ConfigFile)) { return }
     try {
         $json = Get-Content $global:ConfigFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        # Lista editada pela equipe nunca e trocada por uma versao nova da ferramenta.
+        if ($json.PSObject.Properties['Personalizada'] -and [bool]$json.Personalizada) { return }
         $cur  = if ($json.PSObject.Properties['SchemaVersion']) { [int]$json.SchemaVersion } else { 0 }
         if ($cur -lt $global:SchemaVersion) {
             $bkPath = Join-Path $global:ConfigPath ("apps_v{0}_{1}.json" -f $cur,(Get-Date -Format "yyyyMMdd-HHmmss"))
@@ -1757,15 +1788,25 @@ function Install-OnlineApp {
     if ($global:HasWinget -and -not [string]::IsNullOrWhiteSpace($wingetId)) {
         $triedAny=$true
         Set-Status ("Verificando {0}..." -f $appName)
-        if (Test-AppInstalled -WingetId $wingetId) {
-            Write-Log -Message ("[INSTALL] {0} ja instalado (winget). Pulando." -f $appName) -Level "INFO"; return $true
-        }
         $winget=Get-CommandPathSafe -Name "winget"
-        $wargs=@("install","--id",$wingetId,"--exact","--source","winget","--silent",
-                 "--accept-package-agreements","--accept-source-agreements","--disable-interactivity")
+        $comum=@("--id",$wingetId,"--exact","--source","winget","--silent","--accept-package-agreements","--accept-source-agreements","--disable-interactivity")
+        if (Test-AppInstalled -WingetId $wingetId) {
+            # Ja existe: atualiza no lugar. Falha aqui nao e falha de instalacao.
+            Set-Status ("Atualizando {0} via winget..." -f $appName)
+            $r=Invoke-ManagedProcess -FilePath $winget -Arguments (@("upgrade")+$comum) -Description ("[UPDATE] winget {0}" -f $appName) -TimeoutSeconds $timeout -BusyText ("Atualizando {0} via winget..." -f $appName)
+            if ($r.ExitCode -eq 0 -or $r.ExitCode -eq 3010) { Write-Log -Message ("[INSTALL] {0} atualizado." -f $appName) -Level "SUCCESS" }
+            elseif ($r.ExitCode -eq -1978335189) { Write-Log -Message ("[INSTALL] {0} ja esta na versao mais nova." -f $appName) -Level "INFO" }
+            else { Write-Log -Message ("[INSTALL] {0} ja estava instalado, mas nao foi atualizado (winget ExitCode {1})." -f $appName,$r.ExitCode) -Level "WARN" }
+            return $true
+        }
+        $wargs=@("install")+$comum
         if (-not [string]::IsNullOrWhiteSpace($scope)) { $wargs+=@("--scope",$scope) }
         Set-Status ("Instalando {0} via winget..." -f $appName)
         $r=Invoke-ManagedProcess -FilePath $winget -Arguments $wargs -Description ("[INSTALL] winget {0}" -f $appName) -TimeoutSeconds $timeout -BusyText ("Instalando {0} via winget..." -f $appName)
+        if ($r.ExitCode -eq -1978335216 -and -not [string]::IsNullOrWhiteSpace($scope)) {
+            # Pacote sem instalador para todos os usuarios: tenta no escopo que ele oferece.
+            $r=Invoke-ManagedProcess -FilePath $winget -Arguments (@("install")+$comum) -Description ("[INSTALL] winget {0} (sem escopo)" -f $appName) -TimeoutSeconds $timeout -BusyText ("Instalando {0} via winget..." -f $appName)
+        }
         if ($r.ExitCode -eq 0 -or $r.ExitCode -eq -1978335189 -or $r.ExitCode -eq 3010) { $installed=$true }
         if (-not $installed) {
             if (Test-AppInstalled -WingetId $wingetId) { $installed=$true }
@@ -1777,10 +1818,17 @@ function Install-OnlineApp {
         $triedAny=$true
         $choco=Get-CommandPathSafe -Name "choco"
         Set-Status ("Instalando {0} via Chocolatey..." -f $appName)
-        $r=Invoke-ManagedProcess -FilePath $choco -Arguments @("install",$chocoId,"-y","--no-progress","--accept-license") -Description ("[INSTALL] choco {0}" -f $appName) -TimeoutSeconds $timeout -BusyText ("Instalando {0} via Chocolatey..." -f $appName)
+        $r=Invoke-ManagedProcess -FilePath $choco -Arguments @("upgrade",$chocoId,"-y","--no-progress","--accept-license") -Description ("[INSTALL] choco {0}" -f $appName) -TimeoutSeconds $timeout -BusyText ("Instalando {0} via Chocolatey..." -f $appName)
         if ($r.ExitCode -eq 0 -or $r.ExitCode -eq 3010 -or $r.ExitCode -eq 1641) { $installed=$true }
         elseif (([string]$r.Output) -match "already installed") { $installed=$true }
         else { $detail=("choco ExitCode {0}" -f $r.ExitCode) }
+    }
+
+    $urlDireta=""; try{$urlDireta=[string]$App.Url}catch{$urlDireta=""}
+    if (-not $installed -and -not [string]::IsNullOrWhiteSpace($urlDireta)) {
+        Write-Log -Message ("[INSTALL] {0}: usando o download direto do fabricante." -f $appName) -Level "WARN"
+        $triedAny=$true
+        if (Install-DirectApp -App $App) { $installed=$true } else { $detail="download direto falhou" }
     }
 
     if ($installed) { Write-Log -Message ("[INSTALL] {0} concluido." -f $appName) -Level "SUCCESS" }
@@ -2549,7 +2597,10 @@ $script:XamlPanelsA = @'
                                         <Button x:Name="BtnMarcarTodosBusca" Content="Marcar Todos" Width="120" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" Margin="0,0,8,0"/>
                                         <Button x:Name="BtnDesmarcarTodosBusca" Content="Desmarcar Todos" Width="130" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
                                     </StackPanel>
-                                    <Button x:Name="BtnInstalarBusca" Content="Instalar Selecionados da Busca" Style="{StaticResource CardButton}" Background="{DynamicResource BrushSuccess}" Width="240" HorizontalAlignment="Left" Margin="0,10,0,0" Visibility="Collapsed"/>
+                                    <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                        <Button x:Name="BtnInstalarBusca" Content="Instalar Selecionados da Busca" Style="{StaticResource CardButton}" Background="{DynamicResource BrushSuccess}" Width="240" Margin="0,0,10,0" Visibility="Collapsed"/>
+                                        <Button x:Name="BtnAdicionarBusca" Content="Adicionar a Lista Padrao" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}" Width="210" Visibility="Collapsed"/>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
@@ -2557,7 +2608,12 @@ $script:XamlPanelsA = @'
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
 
-                                <TextBlock Grid.Row="0" Grid.Column="0" Text="LISTA PADRAO" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold" Margin="4,6,0,10"/>
+                                <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal" Margin="4,6,0,10">
+                                    <TextBlock Text="LISTA PADRAO" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center"/>
+                                    <Border Background="{DynamicResource BrushAccent}" CornerRadius="4" Padding="7,2" Margin="10,0,0,0">
+                                        <TextBlock Text="Edite do seu jeito" Foreground="White" FontSize="10" FontWeight="Bold"/>
+                                    </Border>
+                                </StackPanel>
                                 <StackPanel Grid.Row="0" Grid.Column="1" Orientation="Horizontal" Margin="14,6,0,10">
                                     <TextBlock Text="PACOTE EXTRA" Foreground="{DynamicResource BrushTextFaint}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center"/>
                                     <Border Background="{DynamicResource BrushAccent}" CornerRadius="4" Padding="7,2" Margin="10,0,0,0">
@@ -2567,13 +2623,22 @@ $script:XamlPanelsA = @'
 
                                 <Border Grid.Row="1" Grid.Column="0" Style="{StaticResource Card}" Margin="0,0,7,0" VerticalAlignment="Top">
                                     <StackPanel>
+                                        <TextBlock Text="Esta lista e sua. Para incluir um programa, use a busca acima e clique em Adicionar a Lista Padrao. Para tirar, marque e clique em Remover. Tudo e instalado na versao mais nova." Foreground="{DynamicResource BrushTextMuted}" FontSize="12" Margin="0,0,0,10" TextWrapping="Wrap"/>
                                         <TextBox x:Name="TxtFiltroApps" Style="{StaticResource SearchBox}" Text="Pesquisar na lista padrao..." Foreground="{DynamicResource BrushTextMuted}" Margin="0,0,0,10"/>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                             <Button x:Name="BtnMarcarTodosApps" Content="Marcar Todos" Width="120" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" Margin="0,0,8,0"/>
                                             <Button x:Name="BtnDesmarcarTodosApps" Content="Desmarcar Todos" Width="130" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
                                         </StackPanel>
                                         <StackPanel x:Name="SpAppsList"/>
-                                        <Button x:Name="BtnInstalarSelecionados" Content="Instalar Selecionados" Width="220" HorizontalAlignment="Left" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}" Margin="0,10,0,0"/>
+                                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                            <Button x:Name="BtnInstalarSelecionados" Content="Instalar Selecionados" Width="200" Style="{StaticResource CardButton}" Background="{DynamicResource BrushAccent}" Margin="0,0,10,0"/>
+                                            <Button x:Name="BtnRemoverApps" Content="Remover" Width="110" Style="{StaticResource CardButton}" Background="{DynamicResource BrushDanger}"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
+                                            <Button x:Name="BtnImportarApps" Content="Importar" Width="90" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" Margin="0,0,8,0"/>
+                                            <Button x:Name="BtnExportarApps" Content="Exportar" Width="90" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}" Margin="0,0,8,0"/>
+                                            <Button x:Name="BtnRestaurarApps" Content="Voltar ao padrao" Width="120" Height="28" FontSize="11" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
+                                        </StackPanel>
                                     </StackPanel>
                                 </Border>
 
@@ -4127,7 +4192,6 @@ $script:XamlPanelsD = @'
                             <Border Grid.Row="1" Grid.Column="1" Margin="5,0,0,12" Style="{StaticResource Card}">
                                 <StackPanel>
                                     <TextBlock Text="CONFIGURACOES" Foreground="{DynamicResource BrushTextMuted}" FontSize="12" FontWeight="Bold" Margin="0,0,0,10"/>
-                                    <Button x:Name="BtnResetAppsJson" Content="Apagar JSON e Recriar Lista Padrao" Height="38" Style="{StaticResource CardButton}" Background="{DynamicResource BrushDanger}" Margin="0,0,0,8"/>
                                     <Button x:Name="BtnAbrirPastaFerramenta" Content="Abrir Pasta da Ferramenta" Height="38" Style="{StaticResource CardButton}" Background="{DynamicResource BrushBorder}" Foreground="{DynamicResource BrushText}"/>
                                 </StackPanel>
                             </Border>
@@ -4471,31 +4535,64 @@ function Show-MainWindow {
         try { Install-ChocolateyPackageManager; & $RefreshPkgMgrStatus } finally { $btn.IsEnabled = $true }
     }.GetNewClosure())
     $spApps = $window.FindName("SpAppsList")
-    $appCheckboxes = @()
-    foreach ($app in $global:AppsList) {
-        $cb = New-Object System.Windows.Controls.CheckBox
-        $cb.Content = $app.Name
-        $cb.Tag = $app
-        [void]$spApps.Children.Add($cb)
-        $appCheckboxes += $cb
-    }
+    $global:AppCheckboxes = @()
+    $RefreshAppsList = {
+        $spApps.Children.Clear()
+        $global:AppCheckboxes = @()
+        foreach ($app in $global:AppsList) {
+            $cb = New-Object System.Windows.Controls.CheckBox
+            $cb.Content = $app.Name
+            $cb.Tag = $app
+            [void]$spApps.Children.Add($cb)
+            $global:AppCheckboxes += $cb
+        }
+    }.GetNewClosure()
+    & $RefreshAppsList
+
+    $window.FindName("BtnRemoverApps").Add_Click({
+        $marcados = @($global:AppCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
+        if ($marcados.Count -eq 0) { Show-Warning "Marque os programas que quer tirar da lista."; return }
+        if (-not (Confirm-Action ("Tirar {0} programa(s) da lista? Nada sera desinstalado do computador." -f $marcados.Count) "Remover da lista")) { return }
+        if (Set-AppListCustom -Apps @($global:AppsList | Where-Object { $marcados -notcontains $_ })) { & $RefreshAppsList; Set-Status "Lista padrao atualizada." "SUCCESS" }
+    }.GetNewClosure())
+    $window.FindName("BtnRestaurarApps").Add_Click({
+        if (-not (Confirm-Action "Trocar a sua lista pela lista original do OpenSDKit? Para guardar a atual, cancele e use Exportar antes." "Voltar ao padrao")) { return }
+        if (Reset-AppDatabaseToDefault) { & $RefreshAppsList; Set-Status "Lista padrao restaurada." "SUCCESS" }
+    }.GetNewClosure())
+    $window.FindName("BtnExportarApps").Add_Click({
+        try {
+            $sfd = New-Object Microsoft.Win32.SaveFileDialog
+            $sfd.Title = "Exportar lista de programas"; $sfd.Filter = "Lista do OpenSDKit (*.json)|*.json"; $sfd.FileName = "programas.json"
+            if ($sfd.ShowDialog($window)) { Copy-Item -LiteralPath $global:ConfigFile -Destination $sfd.FileName -Force -ErrorAction Stop; Set-Status "Lista exportada." "SUCCESS" }
+        } catch { Show-ErrorBox ("Nao foi possivel exportar a lista.`n`n{0}" -f $_.Exception.Message) }
+    }.GetNewClosure())
+    $window.FindName("BtnImportarApps").Add_Click({
+        try {
+            $ofd = New-Object Microsoft.Win32.OpenFileDialog
+            $ofd.Title = "Importar lista de programas"; $ofd.Filter = "Lista do OpenSDKit (*.json)|*.json"
+            if (-not $ofd.ShowDialog($window)) { return }
+            $apps = @(Read-AppListFile -Path $ofd.FileName)
+            if (-not (Confirm-Action ("Trocar a lista atual por esta, com {0} programa(s)?`n`nImporte so arquivos da sua equipe: a lista define o que sera baixado e instalado como Administrador." -f $apps.Count) "Importar lista")) { return }
+            if (Set-AppListCustom -Apps $apps) { & $RefreshAppsList; Set-Status "Lista importada." "SUCCESS" }
+        } catch { Show-ErrorBox ("Nao foi possivel importar a lista.`n`n{0}" -f $_.Exception.Message) }
+    }.GetNewClosure())
     $txtFiltroApps = $window.FindName("TxtFiltroApps")
     $txtFiltroApps.Add_GotFocus({ if ($txtFiltroApps.Text -eq "Pesquisar na lista padrao...") { $txtFiltroApps.Text = "" } }.GetNewClosure())
     $txtFiltroApps.Add_LostFocus({ if ([string]::IsNullOrWhiteSpace($txtFiltroApps.Text)) { $txtFiltroApps.Text = "Pesquisar na lista padrao..." } }.GetNewClosure())
     $txtFiltroApps.Add_TextChanged({
         $texto = $txtFiltroApps.Text.Trim()
         if ($texto -eq "Pesquisar na lista padrao...") { $texto = "" }
-        foreach ($cb in $appCheckboxes) {
+        foreach ($cb in $global:AppCheckboxes) {
             $cb.Visibility = if ($texto -eq "" -or $cb.Content -match [regex]::Escape($texto)) { "Visible" } else { "Collapsed" }
         }
     }.GetNewClosure())
 
-    $window.FindName("BtnMarcarTodosApps").Add_Click({ foreach ($cb in $appCheckboxes) { if ($cb.Visibility -eq "Visible") { $cb.IsChecked = $true } } }.GetNewClosure())
-    $window.FindName("BtnDesmarcarTodosApps").Add_Click({ foreach ($cb in $appCheckboxes) { $cb.IsChecked = $false } }.GetNewClosure())
+    $window.FindName("BtnMarcarTodosApps").Add_Click({ foreach ($cb in $global:AppCheckboxes) { if ($cb.Visibility -eq "Visible") { $cb.IsChecked = $true } } }.GetNewClosure())
+    $window.FindName("BtnDesmarcarTodosApps").Add_Click({ foreach ($cb in $global:AppCheckboxes) { $cb.IsChecked = $false } }.GetNewClosure())
 
     $window.FindName("BtnInstalarSelecionados").Add_Click({
         if (-not $global:IsAdmin) { Show-Warning "Instalacao requer Administrador. Reabra a ferramenta como Admin."; return }
-        $selecionados = @($appCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
+        $selecionados = @($global:AppCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
         if ($selecionados.Count -eq 0) { Show-Warning "Selecione ao menos um aplicativo."; return }
         $ov = Show-BusyOverlay -Text "Instalando aplicativos..."
         $txtOv = if ($ov -ne $null) { $ov.FindName("TxtLoadingStatus") } else { $null }
@@ -4515,6 +4612,7 @@ function Show-MainWindow {
     $txtBuscaOnline    = $window.FindName("TxtBuscaOnline")
     $spBuscaResultados = $window.FindName("SpBuscaResultados")
     $btnInstalarBusca  = $window.FindName("BtnInstalarBusca")
+    $btnAdicionarBusca = $window.FindName("BtnAdicionarBusca")
     $spBuscaBotoesSelecao = $window.FindName("SpBuscaBotoesSelecao")
     $global:BuscaCheckboxes = @()
     $window.FindName("BtnBuscarOnline").Add_Click({
@@ -4529,7 +4627,7 @@ function Show-MainWindow {
             $lbl.Text = "Nenhum resultado encontrado."
             $lbl.Foreground = Get-ThemeBrush "BrushTextMuted"
             [void]$spBuscaResultados.Children.Add($lbl)
-            $btnInstalarBusca.Visibility = "Collapsed"
+            $btnInstalarBusca.Visibility = "Collapsed"; $btnAdicionarBusca.Visibility = "Collapsed"
             $spBuscaBotoesSelecao.Visibility = "Collapsed"
         } else {
             foreach ($row in $rows) {
@@ -4539,13 +4637,20 @@ function Show-MainWindow {
                 [void]$spBuscaResultados.Children.Add($cb)
                 $global:BuscaCheckboxes += $cb
             }
-            $btnInstalarBusca.Visibility = "Visible"
+            $btnInstalarBusca.Visibility = "Visible"; $btnAdicionarBusca.Visibility = "Visible"
             $spBuscaBotoesSelecao.Visibility = "Visible"
         }
         Set-Status ("Busca concluida: {0} resultado(s)." -f @($rows).Count) "SUCCESS"
     }.GetNewClosure())
     $window.FindName("BtnMarcarTodosBusca").Add_Click({ foreach ($cb in $global:BuscaCheckboxes) { $cb.IsChecked = $true } }.GetNewClosure())
     $window.FindName("BtnDesmarcarTodosBusca").Add_Click({ foreach ($cb in $global:BuscaCheckboxes) { $cb.IsChecked = $false } }.GetNewClosure())
+    $btnAdicionarBusca.Add_Click({
+        $marcados = @($global:BuscaCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
+        if ($marcados.Count -eq 0) { Show-Warning "Marque na busca os programas que quer adicionar."; return }
+        $n = Add-AppsFromSearch -Rows $marcados
+        if ($n -gt 0) { & $RefreshAppsList; Show-Info ("{0} programa(s) adicionado(s) a Lista Padrao." -f $n) }
+        elseif ($n -eq 0) { Show-Info "Esses programas ja estao na Lista Padrao." }
+    }.GetNewClosure())
     $btnInstalarBusca.Add_Click({
         if (-not $global:IsAdmin) { Show-Warning "Instalacao requer Administrador."; return }
         $selecionados = @($global:BuscaCheckboxes | Where-Object { $_.IsChecked } | ForEach-Object { $_.Tag })
@@ -4562,7 +4667,7 @@ function Show-MainWindow {
                     Name = $row.Name
                     Winget = if ($row.Source -eq "Winget") { $row.Id } else { "" }
                     Choco = if ($row.Source -eq "Chocolatey") { $row.Id } else { "" }
-                    Scope = ""; TimeoutSeconds = 1800
+                    Scope = "machine"; TimeoutSeconds = 1800
                 }
                 $results[$row.Name] = Install-OnlineApp -App $appObj
             }
@@ -4717,10 +4822,6 @@ function Show-MainWindow {
     $window.FindName("BtnFerrSpooler").Add_Click({ Reset-PrintSpooler }.GetNewClosure())
     $window.FindName("BtnAbrirImpressoras").Add_Click({ Open-PrintersFolder }.GetNewClosure())
 
-    $window.FindName("BtnResetAppsJson").Add_Click({
-        if (-not (Confirm-Action "Isso vai apagar suas customizacoes em apps.json e recriar a lista padrao. Continuar?" "Recriar Lista Padrao")) { return }
-        if (Reset-AppDatabaseToDefault) { Show-Info "Lista padrao recriada. Reabra a ferramenta para atualizar a tela de Instalar Aplicativos." }
-    }.GetNewClosure())
     $window.FindName("BtnAbrirPastaFerramenta").Add_Click({ Open-ToolDataFolder }.GetNewClosure())
 
     $chkCacheChrome  = $window.FindName("ChkCacheChrome")
